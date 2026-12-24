@@ -57,6 +57,7 @@ pub struct Analysis {
     pub suggested: Option<EditPoints>,
     pub peak: f32,
     pub clipped: bool,
+    pub excluded_activity: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -208,6 +209,16 @@ fn samples(reader: &mut WavReader<BufReader<File>>) -> Samples<'_> {
 }
 
 pub fn analyse(path: &Path, threshold_db: f32, points: usize) -> Result<Analysis, String> {
+    analyse_with_guards(path, threshold_db, points, 0, 0)
+}
+
+pub fn analyse_with_guards(
+    path: &Path,
+    threshold_db: f32,
+    points: usize,
+    start_guard_ms: u32,
+    end_guard_ms: u32,
+) -> Result<Analysis, String> {
     if !threshold_db.is_finite() || !(-100.0..=0.0).contains(&threshold_db) {
         return Err("Silence threshold must be between -100 and 0 dBFS.".into());
     }
@@ -222,12 +233,18 @@ pub fn analyse(path: &Path, threshold_db: f32, points: usize) -> Result<Analysis
     }
     let bin_size = frames.div_ceil(points as u64);
     let window_size = (u64::from(sample_rate) / 100).max(1);
+    let guard_start = (u64::from(sample_rate) * u64::from(start_guard_ms) / 1000).min(frames);
+    let guard_end = frames.saturating_sub(u64::from(sample_rate) * u64::from(end_guard_ms) / 1000);
     let threshold = 10_f64.powf(f64::from(threshold_db) / 20.0);
     let mut waveform = Vec::new();
     let mut bin_min = f32::INFINITY;
     let mut bin_max = f32::NEG_INFINITY;
     let mut peak = 0_f32;
     let mut energy = 0_f64;
+    let mut included_count = 0_u64;
+    let mut excluded_energy = 0_f64;
+    let mut excluded_count = 0_u64;
+    let mut excluded_activity = false;
     let mut window_count = 0_u64;
     let mut window_start = 0_u64;
     let mut speech_start = None;
@@ -238,7 +255,14 @@ pub fn analyse(path: &Path, threshold_db: f32, points: usize) -> Result<Analysis
         bin_min = bin_min.min(sample);
         bin_max = bin_max.max(sample);
         peak = peak.max(sample.abs());
-        energy += f64::from(sample) * f64::from(sample);
+        let sample_energy = f64::from(sample) * f64::from(sample);
+        if count >= guard_start && count < guard_end {
+            energy += sample_energy;
+            included_count += 1;
+        } else {
+            excluded_energy += sample_energy;
+            excluded_count += 1;
+        }
         window_count += 1;
         count += 1;
         if count % bin_size == 0 || count == frames {
@@ -250,13 +274,19 @@ pub fn analyse(path: &Path, threshold_db: f32, points: usize) -> Result<Analysis
             bin_max = f32::NEG_INFINITY;
         }
         if window_count == window_size || count == frames {
-            if (energy / window_count as f64).sqrt() >= threshold {
-                speech_start.get_or_insert(window_start);
-                speech_end = count;
+            if included_count > 0 && (energy / included_count as f64).sqrt() >= threshold {
+                speech_start.get_or_insert(window_start.max(guard_start));
+                speech_end = count.min(guard_end);
+            }
+            if excluded_count > 0 && (excluded_energy / excluded_count as f64).sqrt() >= threshold {
+                excluded_activity = true;
             }
             window_start = count;
             window_count = 0;
             energy = 0.0;
+            included_count = 0;
+            excluded_energy = 0.0;
+            excluded_count = 0;
         }
     }
     if count != frames {
@@ -265,8 +295,8 @@ pub fn analyse(path: &Path, threshold_db: f32, points: usize) -> Result<Analysis
     let padding = u64::from(sample_rate) * 80 / 1000;
     let fade = u64::from(sample_rate) * 8 / 1000;
     let suggested = speech_start.map(|speech_start| {
-        let start = speech_start.saturating_sub(padding);
-        let end = (speech_end + padding).min(frames);
+        let start = speech_start.saturating_sub(padding).max(guard_start);
+        let end = (speech_end + padding).min(guard_end);
         EditPoints {
             start,
             fade_in_end: (start + fade).min(speech_start),
@@ -281,6 +311,7 @@ pub fn analyse(path: &Path, threshold_db: f32, points: usize) -> Result<Analysis
         suggested,
         peak,
         clipped: peak >= 0.999,
+        excluded_activity,
     })
 }
 
@@ -551,6 +582,47 @@ mod tests {
         let path = temp.path().join("silence.wav");
         source(&path, 16_000, &[0.0; 1600]);
         assert!(analyse(&path, -40.0, 10).unwrap().suggested.is_none());
+    }
+
+    #[test]
+    fn keyboard_guards_exclude_boundary_clicks_without_removing_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("clicks.wav");
+        for rate in [16_000, 48_000] {
+            let mut values = vec![0.0; rate as usize];
+            values[..rate as usize / 100].fill(0.8);
+            values[rate as usize - rate as usize / 100..].fill(0.8);
+            values[rate as usize / 3..rate as usize / 2].fill(0.3);
+            source(&path, rate, &values);
+            let full = analyse(&path, -40.0, 100).unwrap().suggested.unwrap();
+            assert_eq!(full.start, 0);
+            assert_eq!(full.end, u64::from(rate));
+            let guarded = analyse_with_guards(&path, -40.0, 100, 200, 150).unwrap();
+            let edit = guarded.suggested.unwrap();
+            assert!(guarded.excluded_activity);
+            assert!(edit.start >= u64::from(rate) * 200 / 1000);
+            assert!(edit.start < u64::from(rate) / 3);
+            assert!(edit.end > u64::from(rate) / 2);
+            assert!(edit.end <= u64::from(rate) * 850 / 1000);
+            assert_eq!(WavReader::open(&path).unwrap().duration(), rate);
+        }
+    }
+
+    #[test]
+    fn keyboard_clicks_alone_and_overlapping_guards_do_not_accept_silence() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("click.wav");
+        let mut values = vec![0.0; 16_000];
+        values[..160].fill(0.8);
+        values[15_840..].fill(0.8);
+        source(&path, 16_000, &values);
+        let analysis = analyse_with_guards(&path, -40.0, 100, 200, 150).unwrap();
+        assert!(analysis.suggested.is_none());
+        assert!(analysis.excluded_activity);
+        source(&path, 16_000, &[0.5; 1600]);
+        let analysis = analyse_with_guards(&path, -40.0, 100, 200, 150).unwrap();
+        assert!(analysis.suggested.is_none());
+        assert!(analysis.excluded_activity);
     }
 
     #[test]

@@ -46,6 +46,7 @@ type Jobs = Arc<Mutex<BTreeMap<Uuid, CaptureJob>>>;
 struct ActiveTake {
     id: Uuid,
     target: CaptureTarget,
+    keyboard_start: bool,
 }
 
 struct LiveCapture {
@@ -110,6 +111,7 @@ enum WriteMessage {
         previous: Option<(Uuid, bool)>,
         next: Option<ActiveTake>,
         sample_rate: u32,
+        keyboard_end: bool,
     },
     Samples {
         id: Uuid,
@@ -192,6 +194,7 @@ fn writer_loop(rx: Receiver<WriteMessage>, jobs: Jobs, shared: Arc<Mutex<LiveCap
                 previous,
                 next,
                 sample_rate,
+                keyboard_end,
             } => {
                 if let Some((id, accept)) = previous {
                     match current.take() {
@@ -207,6 +210,15 @@ fn writer_loop(rx: Receiver<WriteMessage>, jobs: Jobs, shared: Arc<Mutex<LiveCap
                                 staged.error = Some(format!("Cannot flush staged audio: {error}"));
                             }
                             let take = staged.take;
+                            if accept && keyboard_end && staged.has_pending {
+                                if let Err(error) =
+                                    project::set_pending_keyboard_end(&take.target, take.id)
+                                {
+                                    staged.error = Some(format!(
+                                        "Cannot save keyboard transition protection: {error}"
+                                    ));
+                                }
+                            }
                             if !accept && staged.has_pending {
                                 match project::discard_take(&take.target, take.id) {
                                     Ok(()) => {
@@ -240,7 +252,12 @@ fn writer_loop(rx: Receiver<WriteMessage>, jobs: Jobs, shared: Arc<Mutex<LiveCap
                     }
                 }
                 if let Some(take) = next {
-                    let prepared = project::prepare_take(take.target.clone(), take.id, sample_rate);
+                    let prepared = project::prepare_take(
+                        take.target.clone(),
+                        take.id,
+                        sample_rate,
+                        take.keyboard_start,
+                    );
                     current = Some(match prepared {
                         Ok(file) => StagedWriter {
                             take,
@@ -463,7 +480,12 @@ impl Recorder {
         Ok(())
     }
 
-    fn start(&self, settings: DeviceSettings, target: CaptureTarget) -> Result<Uuid, String> {
+    fn start(
+        &self,
+        settings: DeviceSettings,
+        target: CaptureTarget,
+        keyboard: bool,
+    ) -> Result<Uuid, String> {
         if self.starting.swap(true, Ordering::SeqCst) {
             return Err("Recording is already starting.".into());
         }
@@ -502,6 +524,7 @@ impl Recorder {
         let take = ActiveTake {
             id: Uuid::new_v4(),
             target,
+            keyboard_start: keyboard,
         };
         {
             let mut live = shared
@@ -513,6 +536,7 @@ impl Recorder {
                     previous: None,
                     next: Some(take.clone()),
                     sample_rate,
+                    keyboard_end: false,
                 })
                 .map_err(|e| format!("Cannot start audio staging: {e}"))?;
             live.reset(Some(take.clone()));
@@ -535,6 +559,7 @@ impl Recorder {
         &self,
         action: &str,
         next: Option<CaptureTarget>,
+        keyboard: bool,
     ) -> Result<Option<Uuid>, String> {
         let mut active = self
             .active
@@ -569,6 +594,7 @@ impl Recorder {
         let next_take = next_target.map(|target| ActiveTake {
             id: Uuid::new_v4(),
             target,
+            keyboard_start: keyboard,
         });
         let sample_rate = live.sample_rate;
         let mut jobs = self
@@ -580,6 +606,7 @@ impl Recorder {
                 previous: Some((previous.id, accept)),
                 next: next_take.clone(),
                 sample_rate,
+                keyboard_end: keyboard,
             })
             .map_err(|e| format!("Cannot transition recording: {e}"))?;
         jobs.insert(
@@ -666,13 +693,14 @@ pub async fn start_recording(
     recorder: State<'_, Recorder>,
     player: State<'_, crate::playback::Player>,
     target: CaptureTarget,
+    keyboard: bool,
 ) -> Result<Uuid, String> {
     if player.is_active()? {
         return Err("Stop playback before recording.".into());
     }
     let settings = devices::get_audio_settings(app)?;
     let recorder = recorder.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || recorder.start(settings, target))
+    tauri::async_runtime::spawn_blocking(move || recorder.start(settings, target, keyboard))
         .await
         .map_err(|e| format!("Cannot start recording worker: {e}"))?
 }
@@ -682,8 +710,9 @@ pub fn transition_recording(
     recorder: State<'_, Recorder>,
     action: String,
     next: Option<CaptureTarget>,
+    keyboard: bool,
 ) -> Result<Option<Uuid>, String> {
-    recorder.transition(&action, next)
+    recorder.transition(&action, next, keyboard)
 }
 
 #[tauri::command]
@@ -697,16 +726,23 @@ pub fn retry_pending_take(
     target: CaptureTarget,
     take_id: Uuid,
     threshold_db: f32,
+    include_keyboard_windows: bool,
 ) -> Result<(), String> {
     let take = ActiveTake {
         id: take_id,
         target,
+        keyboard_start: false,
     };
     recorder.reserve_pending(&take, "processing")?;
     let jobs = Arc::clone(&recorder.jobs);
     thread::spawn(move || {
-        let result = project::prepare_retry(&take.target, take.id, threshold_db)
-            .and_then(|_| project::finish_take(&take.target, take.id));
+        let result = project::prepare_retry(
+            &take.target,
+            take.id,
+            threshold_db,
+            include_keyboard_windows,
+        )
+        .and_then(|_| project::finish_take(&take.target, take.id));
         match result {
             Ok(result) => set_job(
                 &jobs,
@@ -730,6 +766,7 @@ pub fn discard_pending_take(
     let take = ActiveTake {
         id: take_id,
         target,
+        keyboard_start: false,
     };
     recorder.reserve_pending(&take, "discarding")?;
     match project::discard_take(&take.target, take.id) {
@@ -779,6 +816,7 @@ mod tests {
         let shared = shared(tx);
         let take = ActiveTake {
             id: Uuid::new_v4(),
+            keyboard_start: false,
             target: CaptureTarget {
                 project_path: "/tmp/example".into(),
                 list_id: Uuid::new_v4(),
@@ -821,6 +859,7 @@ mod tests {
         .unwrap();
         let take = |cue: &str| ActiveTake {
             id: Uuid::new_v4(),
+            keyboard_start: false,
             target: CaptureTarget {
                 project_path: project.path.clone(),
                 list_id,
@@ -846,10 +885,12 @@ mod tests {
                     previous: None,
                     next: Some(first.clone()),
                     sample_rate: 16_000,
+                    keyboard_end: false,
                 })
                 .unwrap();
             live.reset(Some(first.clone()));
         }
+
         input_callback(&vec![0.25_f32; 3200], 1, &shared);
         {
             let mut live = shared.lock().unwrap();
@@ -858,6 +899,7 @@ mod tests {
                     previous: Some((first.id, true)),
                     next: Some(second.clone()),
                     sample_rate: 16_000,
+                    keyboard_end: false,
                 })
                 .unwrap();
             live.reset(Some(second.clone()));
@@ -870,6 +912,7 @@ mod tests {
                     previous: Some((second.id, true)),
                     next: None,
                     sample_rate: 16_000,
+                    keyboard_end: false,
                 })
                 .unwrap();
             live.reset(None);
@@ -896,5 +939,112 @@ mod tests {
         let mut two = hound::WavReader::open(path.join("Recordings/cues/two-T01.wav")).unwrap();
         assert_eq!(one.samples::<f32>().next().unwrap().unwrap(), 0.25);
         assert_eq!(two.samples::<f32>().next().unwrap().unwrap(), 0.75);
+    }
+    #[test]
+    fn keyboard_transition_protects_both_takes_and_preserves_audio() {
+        let temp = tempfile::tempdir().unwrap();
+        let csv = temp.path().join("cues.csv");
+        fs::write(&csv, "id,file\none,one\ntwo,two\n").unwrap();
+        let project =
+            project::create_project(temp.path().to_str().unwrap().into(), "Project".into())
+                .unwrap();
+        let project =
+            project::import_csv(project.path, csv.to_str().unwrap().into(), true).unwrap();
+        let list_id = project.project.lists[0].id;
+        project::set_mapping(
+            project.path.clone(),
+            list_id,
+            Mapping {
+                id: Some(0),
+                prompt: None,
+                subfolder: None,
+                filename: Some(1),
+            },
+        )
+        .unwrap();
+        let target = |cue: &str| CaptureTarget {
+            project_path: project.path.clone(),
+            list_id,
+            cue_id: cue.into(),
+            subfolder: "".into(),
+            filename: cue.into(),
+            suffix: Default::default(),
+            threshold_db: -40.0,
+        };
+        let first = ActiveTake {
+            id: Uuid::new_v4(),
+            target: target("one"),
+            keyboard_start: false,
+        };
+        let (tx, rx) = mpsc::sync_channel(QUEUE_CAPACITY);
+        let shared = shared(tx);
+        let jobs: Jobs = Arc::default();
+        let worker_jobs = Arc::clone(&jobs);
+        let worker_shared = Arc::clone(&shared);
+        let worker = thread::spawn(move || writer_loop(rx, worker_jobs, worker_shared));
+        {
+            let mut live = shared.lock().unwrap();
+            live.tx
+                .send(WriteMessage::Switch {
+                    previous: None,
+                    next: Some(first.clone()),
+                    sample_rate: 16_000,
+                    keyboard_end: false,
+                })
+                .unwrap();
+            live.reset(Some(first.clone()));
+        }
+        let (stop, _stop_rx) = mpsc::channel();
+        let recorder = Recorder {
+            active: Arc::new(Mutex::new(Some(Session {
+                shared: Arc::clone(&shared),
+                stop,
+            }))),
+            jobs: Arc::clone(&jobs),
+            starting: Arc::new(AtomicBool::new(false)),
+        };
+        let mut first_audio = vec![0.0_f32; 16_000];
+        first_audio[4000..8000].fill(0.3);
+        first_audio[15_840..].fill(0.8);
+        input_callback(&first_audio, 1, &shared);
+        let second_id = recorder
+            .transition("accept_next", Some(target("two")), true)
+            .unwrap()
+            .unwrap();
+        let mut second_audio = vec![0.0_f32; 16_000];
+        second_audio[..160].fill(0.8);
+        second_audio[6000..10_000].fill(0.3);
+        input_callback(&second_audio, 1, &shared);
+        recorder.transition("finish", None, false).unwrap();
+        worker.join().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let state = jobs.lock().unwrap();
+            if [first.id, second_id]
+                .iter()
+                .all(|id| state.get(id).is_some_and(|job| job.status == "saved"))
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "jobs: {state:?}");
+            drop(state);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let cues = project::list_cues(project.path.clone(), list_id)
+            .unwrap()
+            .cues;
+        let first_take = &cues[0].state.takes[0];
+        let second_take = &cues[1].state.takes[0];
+        assert_eq!((first_take.frames, second_take.frames), (16_000, 16_000));
+        assert!(first_take.edit.end <= 13_600);
+        assert!(second_take.edit.start >= 3_200);
+        assert!(first_take.keyboard_activity_excluded && second_take.keyboard_activity_excluded);
+        let root = std::path::Path::new(&project.path);
+        let mut first_wav =
+            hound::WavReader::open(root.join("Recordings/cues/one-T01.wav")).unwrap();
+        let mut second_wav =
+            hound::WavReader::open(root.join("Recordings/cues/two-T01.wav")).unwrap();
+        assert_eq!(first_wav.samples::<f32>().last().unwrap().unwrap(), 0.8);
+        assert_eq!(second_wav.samples::<f32>().next().unwrap().unwrap(), 0.8);
     }
 }

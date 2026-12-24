@@ -90,6 +90,8 @@ pub struct Take {
     pub sample_rate: u32,
     pub frames: u64,
     pub edit: EditPoints,
+    #[serde(default)]
+    pub keyboard_activity_excluded: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -112,6 +114,10 @@ pub struct PendingTake {
     #[serde(default = "default_threshold")]
     pub threshold_db: f32,
     pub error: Option<String>,
+    #[serde(default)]
+    pub keyboard_start: bool,
+    #[serde(default)]
+    pub keyboard_end: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1164,7 +1170,12 @@ pub fn validate_capture_target(target: &CaptureTarget) -> Result<(), String> {
     check_target(&root, &mut project, target)
 }
 
-pub fn prepare_take(target: CaptureTarget, id: Uuid, sample_rate: u32) -> Result<File, String> {
+pub fn prepare_take(
+    target: CaptureTarget,
+    id: Uuid,
+    sample_rate: u32,
+    keyboard_start: bool,
+) -> Result<File, String> {
     if sample_rate == 0 {
         return Err("Invalid recording sample rate.".into());
     }
@@ -1198,10 +1209,27 @@ pub fn prepare_take(target: CaptureTarget, id: Uuid, sample_rate: u32) -> Result
         sample_rate,
         threshold_db: target.threshold_db,
         error: None,
+        keyboard_start,
+        keyboard_end: false,
     });
     save(&root, &project)
         .map_err(|e| format!("{e}. The staging file remains at {}.", raw_path.display()))?;
     Ok(file)
+}
+
+pub fn set_pending_keyboard_end(target: &CaptureTarget, id: Uuid) -> Result<(), String> {
+    let _guard = lock_project()?;
+    let root = project_dir(&target.project_path)?;
+    let mut project = load(&root)?;
+    let pending = project
+        .lists
+        .iter_mut()
+        .find(|list| list.id == target.list_id)
+        .and_then(|list| list.cues.get_mut(&target.cue_id))
+        .and_then(|state| state.pending.iter_mut().find(|pending| pending.id == id))
+        .ok_or("Pending take not found.")?;
+    pending.keyboard_end = true;
+    save(&root, &project)
 }
 
 pub fn fail_take(target: &CaptureTarget, id: Uuid, error: &str) -> Result<(), String> {
@@ -1298,10 +1326,20 @@ pub fn finish_take(target: &CaptureTarget, id: Uuid) -> Result<CompletedTake, St
         .map_err(|e| message("Cannot create source WAV", e))?;
     let prepared = (|| {
         let frames = audio::raw_to_source_wav(&raw, output, pending.sample_rate)?;
-        let analysis = audio::analyse(&temporary, pending.threshold_db, 512)?;
-        let edit = analysis
-            .suggested
-            .ok_or("No speech detected; the staged recording was retained for review.")?;
+        let analysis = audio::analyse_with_guards(
+            &temporary,
+            pending.threshold_db,
+            512,
+            if pending.keyboard_start { 200 } else { 0 },
+            if pending.keyboard_end { 150 } else { 0 },
+        )?;
+        let edit = analysis.suggested.ok_or_else(|| {
+            if pending.keyboard_start || pending.keyboard_end {
+                "No speech detected outside the keyboard transition windows; staged audio was retained. Retry without keyboard protection if speech falls in those windows."
+            } else {
+                "No speech detected; the staged recording was retained for retry or discard."
+            }
+        })?;
         audio::append_identity(
             &temporary,
             &WavIdentity {
@@ -1311,16 +1349,19 @@ pub fn finish_take(target: &CaptureTarget, id: Uuid) -> Result<CompletedTake, St
                 take_id: id,
             },
         )?;
-        let warning = if analysis.clipped {
-            Some("The take may be clipped.".to_string())
+        let mut warnings = Vec::new();
+        if analysis.clipped {
+            warnings.push("The take may be clipped.".to_string());
         } else if analysis.peak < 0.05 {
-            Some("The take is very quiet.".to_string())
-        } else {
-            None
-        };
-        Ok::<_, String>((frames, edit, warning))
+            warnings.push("The take is very quiet.".to_string());
+        }
+        if analysis.excluded_activity {
+            warnings.push("Sound was excluded near a keyboard transition; review the trim in case it includes speech.".to_string());
+        }
+        Ok::<_, String>((frames, edit, warnings, analysis.excluded_activity))
     })();
-    let (frames, edit, warning) = prepared.map_err(|error| remove_temporary(&temporary, error))?;
+    let (frames, edit, mut warnings, keyboard_activity_excluded) =
+        prepared.map_err(|error| remove_temporary(&temporary, error))?;
     let commit = (|| {
         let _guard = lock_project()?;
         let root = project_dir(&target.project_path)?;
@@ -1344,6 +1385,8 @@ pub fn finish_take(target: &CaptureTarget, id: Uuid) -> Result<CompletedTake, St
             || current.index != pending.index
             || current.sample_rate != pending.sample_rate
             || current.threshold_db != pending.threshold_db
+            || current.keyboard_start != pending.keyboard_start
+            || current.keyboard_end != pending.keyboard_end
         {
             return Err("Pending take changed during processing.".into());
         }
@@ -1369,6 +1412,7 @@ pub fn finish_take(target: &CaptureTarget, id: Uuid) -> Result<CompletedTake, St
             sample_rate: pending.sample_rate,
             frames,
             edit,
+            keyboard_activity_excluded,
         });
         state.pending.retain(|item| item.id != id);
         save(&root, &project).map_err(|e| {
@@ -1382,7 +1426,6 @@ pub fn finish_take(target: &CaptureTarget, id: Uuid) -> Result<CompletedTake, St
     if let Err(error) = commit {
         return Err(remove_temporary(&temporary, error));
     }
-    let mut warnings: Vec<String> = warning.into_iter().collect();
     for path in [&temporary, &raw] {
         if let Err(error) = fs::remove_file(path) {
             warnings.push(format!(
@@ -1531,7 +1574,12 @@ pub fn delete_take(
     Ok(())
 }
 
-pub fn prepare_retry(target: &CaptureTarget, id: Uuid, threshold_db: f32) -> Result<(), String> {
+pub fn prepare_retry(
+    target: &CaptureTarget,
+    id: Uuid,
+    threshold_db: f32,
+    include_keyboard_windows: bool,
+) -> Result<(), String> {
     validate_threshold(threshold_db)?;
     let _guard = lock_project()?;
     let root = project_dir(&target.project_path)?;
@@ -1549,6 +1597,10 @@ pub fn prepare_retry(target: &CaptureTarget, id: Uuid, threshold_db: f32) -> Res
         .and_then(|state| state.pending.iter_mut().find(|pending| pending.id == id))
         .ok_or("Pending take not found.")?;
     pending.threshold_db = threshold_db;
+    if include_keyboard_windows {
+        pending.keyboard_start = false;
+        pending.keyboard_end = false;
+    }
     pending.error = None;
     save(&root, &project)
 }
@@ -2445,7 +2497,7 @@ mod tests {
         )
         .unwrap();
         let first_id = Uuid::new_v4();
-        let first = prepare_take(target.clone(), first_id, 48_000).unwrap();
+        let first = prepare_take(target.clone(), first_id, 48_000, false).unwrap();
         let cues = list_cues(project.path.clone(), list_id).unwrap();
         assert_eq!(
             cues.cues[0].state.pending[0].path,
@@ -2454,7 +2506,7 @@ mod tests {
         drop(first);
         discard_take(&target, first_id).unwrap();
         let second_id = Uuid::new_v4();
-        let second = prepare_take(target.clone(), second_id, 48_000).unwrap();
+        let second = prepare_take(target.clone(), second_id, 48_000, false).unwrap();
         let cues = list_cues(project.path, list_id).unwrap();
         assert_eq!(
             cues.cues[0].state.pending[0].path,
@@ -2514,7 +2566,7 @@ mod tests {
             threshold_db: default_threshold(),
         };
         let take_id = Uuid::new_v4();
-        let mut prepared = prepare_take(target.clone(), take_id, 16_000).unwrap();
+        let mut prepared = prepare_take(target.clone(), take_id, 16_000, false).unwrap();
         for frame in 0..16_000 {
             let sample = if (4_000..8_000).contains(&frame) {
                 0.5_f32
@@ -2592,7 +2644,7 @@ mod tests {
             threshold_db: default_threshold(),
         };
         let take_id = Uuid::new_v4();
-        let mut raw = prepare_take(target.clone(), take_id, 16_000).unwrap();
+        let mut raw = prepare_take(target.clone(), take_id, 16_000, false).unwrap();
         for frame in 0..4000 {
             let sample = if (1000..3000).contains(&frame) {
                 0.5_f32
@@ -2839,7 +2891,7 @@ mod tests {
             threshold_db: default_threshold(),
         };
         let take_id = Uuid::new_v4();
-        let mut prepared = prepare_take(target.clone(), take_id, 16_000).unwrap();
+        let mut prepared = prepare_take(target.clone(), take_id, 16_000, false).unwrap();
         prepared.write_all(&vec![0_u8; 6400]).unwrap();
         drop(prepared);
         assert!(
@@ -2858,5 +2910,61 @@ mod tests {
                 .takes
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn keyboard_guards_survive_staging_and_allow_explicit_recovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("cues.csv");
+        fs::write(&source, "id,file\none,hello\n").unwrap();
+        let project =
+            create_project(temp.path().to_str().unwrap().into(), "Project".into()).unwrap();
+        let project = import_csv(project.path, source.to_str().unwrap().into(), true).unwrap();
+        let list_id = project.project.lists[0].id;
+        set_mapping(
+            project.path.clone(),
+            list_id,
+            Mapping {
+                id: Some(0),
+                prompt: None,
+                filename: Some(1),
+                subfolder: None,
+            },
+        )
+        .unwrap();
+        let target = CaptureTarget {
+            project_path: project.path.clone(),
+            list_id,
+            cue_id: "one".into(),
+            subfolder: "".into(),
+            filename: "hello".into(),
+            suffix: TakeSuffix::default(),
+            threshold_db: -40.0,
+        };
+        let id = Uuid::new_v4();
+        let mut raw = prepare_take(target.clone(), id, 16_000, true).unwrap();
+        for frame in 0..16_000 {
+            let sample = if frame < 160 || frame >= 15_840 {
+                0.8_f32
+            } else {
+                0.0
+            };
+            raw.write_all(&sample.to_le_bytes()).unwrap();
+        }
+        drop(raw);
+        set_pending_keyboard_end(&target, id).unwrap();
+        assert!(finish_take(&target, id).unwrap_err().contains("No speech"));
+        let pending = &list_cues(project.path.clone(), list_id).unwrap().cues[0]
+            .state
+            .pending[0];
+        assert!(pending.keyboard_start && pending.keyboard_end);
+        prepare_retry(&target, id, -40.0, true).unwrap();
+        finish_take(&target, id).unwrap();
+        let take = &list_cues(project.path, list_id).unwrap().cues[0]
+            .state
+            .takes[0];
+        assert_eq!(take.frames, 16_000);
+        assert_eq!(take.edit.start, 0);
+        assert_eq!(take.edit.end, 16_000);
     }
 }
