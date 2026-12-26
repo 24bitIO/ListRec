@@ -20,6 +20,8 @@ pub struct Shortcuts {
     pub retake: String,
     pub accept_another: String,
     pub accept_next: String,
+    pub accept_stop: String,
+    pub discard: String,
 }
 
 impl Default for Shortcuts {
@@ -28,6 +30,8 @@ impl Default for Shortcuts {
             retake: "R".into(),
             accept_another: "T".into(),
             accept_next: "N".into(),
+            accept_stop: "S".into(),
+            discard: "Escape".into(),
         }
     }
 }
@@ -94,15 +98,18 @@ fn save(path: &Path, settings: &DeviceSettings) -> Result<(), String> {
         &settings.shortcuts.retake,
         &settings.shortcuts.accept_another,
         &settings.shortcuts.accept_next,
+        &settings.shortcuts.accept_stop,
+        &settings.shortcuts.discard,
     ];
     if shortcuts
         .iter()
         .any(|key| key.trim().is_empty() || key.len() > 80)
-        || shortcuts[0] == shortcuts[1]
-        || shortcuts[0] == shortcuts[2]
-        || shortcuts[1] == shortcuts[2]
+        || shortcuts
+            .iter()
+            .enumerate()
+            .any(|(index, key)| shortcuts[index + 1..].contains(key))
     {
-        return Err("Choose three different, non-empty keyboard shortcuts.".into());
+        return Err("Choose five different, non-empty keyboard shortcuts.".into());
     }
     let parent = path.parent().ok_or("Invalid audio settings location.")?;
     fs::create_dir_all(parent).map_err(|e| format!("Cannot create settings folder: {e}"))?;
@@ -226,5 +233,57 @@ mod tests {
         let loaded = load(&path).unwrap();
         assert_eq!(loaded.input, saved.input);
         assert_eq!(loaded.output, saved.output);
+    }
+
+    #[test]
+    fn existing_shortcuts_default_discard_to_escape_and_allow_customization() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("audio.json");
+        fs::write(
+            &path,
+            r#"{"shortcuts":{"retake":"R","accept_another":"T","accept_next":"N"}}"#,
+        )
+        .unwrap();
+        let mut settings = load(&path).unwrap();
+        assert_eq!(settings.shortcuts.discard, "Escape");
+        assert_eq!(settings.shortcuts.accept_stop, "S");
+        settings.shortcuts.discard = "Ctrl+D".into();
+        save(&path, &settings).unwrap();
+        assert_eq!(load(&path).unwrap().shortcuts.discard, "Ctrl+D");
+    }
+
+    #[test]
+    fn discard_shortcut_must_be_nonempty_and_distinct() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("audio.json");
+        for value in ["", "R", "T", "N", "S"] {
+            let mut settings = DeviceSettings::default();
+            settings.shortcuts.discard = value.into();
+            assert!(
+                save(&path, &settings)
+                    .unwrap_err()
+                    .contains("five different")
+            );
+        }
+    }
+
+    #[test]
+    fn existing_shortcuts_default_stop_and_allow_customization() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("audio.json");
+        fs::write(
+            &path,
+            r#"{"shortcuts":{"retake":"R","accept_another":"T","accept_next":"N","discard":"Escape"}}"#,
+        )
+        .unwrap();
+        let mut settings = load(&path).unwrap();
+        assert_eq!(settings.shortcuts.accept_stop, "S");
+        settings.shortcuts.accept_stop = "Ctrl+S".into();
+        save(&path, &settings).unwrap();
+        assert_eq!(load(&path).unwrap().shortcuts.accept_stop, "Ctrl+S");
+        for value in ["", "R", "T", "N", "Escape"] {
+            settings.shortcuts.accept_stop = value.into();
+            assert!(save(&path, &settings).is_err());
+        }
     }
 }
