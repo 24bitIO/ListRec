@@ -1934,10 +1934,11 @@
   .notification-notice { border-color: #45685d; background: #24312e; color: #c1d9cf; }
   .notification.fading { opacity: 0; transform: translateY(-3px); pointer-events: none; }
   .record-panel h3 { margin-top: 12px; margin-bottom: 6px; }
-  .input-meter { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; margin-bottom: 16px; }
-  .input-meter-label { font-size: 13px; font-weight: 600; }
-  .input-meter-controls { display: grid; justify-items: end; gap: 6px; }
-  .meter-row { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+  .input-meter { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 16px; }
+  .input-meter-level { display: flex; flex: 1 1 190px; align-items: center; gap: 8px; min-width: 190px; }
+  .input-meter-label { font-size: 13px; font-weight: 600; white-space: nowrap; }
+  .input-meter-controls { display: flex; align-items: center; gap: 8px; }
+  .meter-row { display: flex; flex: 1; align-items: center; gap: 8px; min-width: 0; }
   .meter-track { position: relative; flex: 1; min-width: 0; height: 12px; border: 1px solid #455268; border-radius: 4px; background: #111823; }
   .meter-fill { height: 100%; background: #80dbc2; border-radius: 3px; }
   .meter-track.clipping .meter-fill { background: #ff7b82; }
@@ -1945,7 +1946,7 @@
   .meter-value { min-width: 65px; text-align: right; font-size: 12px; color: #a8b3c2; }
   .input-gain { display: flex; align-items: center; gap: 6px; }
   .input-gain span { font-weight: 400; }
-  .input-meter > .unfinished { grid-column: 1 / -1; }
+  .input-meter > .unfinished { flex-basis: 100%; }
   .record-panel .section-heading h3 { margin: 0; }
   .record-panel input:not([type="checkbox"]), .record-panel textarea { padding: 6px 8px; }
   .cue-fields { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(180px, 1fr); gap: 10px; align-items: stretch; }
