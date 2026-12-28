@@ -35,6 +35,7 @@ pub struct CaptureStatus {
     pub cue_id: Option<String>,
     pub sample_rate: u32,
     pub frames: u64,
+    pub peak: f32,
     pub waveform: Vec<LivePoint>,
     pub error: Option<String>,
     pub jobs: Vec<CaptureJob>,
@@ -51,9 +52,11 @@ struct ActiveTake {
 
 struct LiveCapture {
     tx: SyncSender<WriteMessage>,
+    gain: devices::InputGain,
     current: Option<ActiveTake>,
     sample_rate: u32,
     frames: u64,
+    peak: f32,
     waveform: Vec<LivePoint>,
     bin_size: u64,
     bin_count: u64,
@@ -78,6 +81,7 @@ impl LiveCapture {
 
     fn append_waveform(&mut self, samples: &[f32]) {
         for sample in samples {
+            self.peak = self.peak.max(sample.abs());
             self.bin_min = self.bin_min.min(*sample);
             self.bin_max = self.bin_max.max(*sample);
             self.bin_count += 1;
@@ -332,6 +336,7 @@ where
         return;
     }
     let id = take.id;
+    let gain = live.gain.linear();
     let mut values = Vec::with_capacity(data.len() / channels);
     for frame in data.chunks_exact(channels) {
         let value = frame
@@ -343,7 +348,7 @@ where
             live.error = Some("The input device supplied an invalid audio sample.".into());
             return;
         }
-        values.push(value as f32);
+        values.push(value as f32 * gain);
     }
     match live.tx.try_send(WriteMessage::Samples {
         id,
@@ -485,6 +490,7 @@ impl Recorder {
         settings: DeviceSettings,
         target: CaptureTarget,
         keyboard: bool,
+        gain: devices::InputGain,
     ) -> Result<Uuid, String> {
         if self.starting.swap(true, Ordering::SeqCst) {
             return Err("Recording is already starting.".into());
@@ -503,9 +509,11 @@ impl Recorder {
         let (tx, rx) = mpsc::sync_channel(QUEUE_CAPACITY);
         let shared = Arc::new(Mutex::new(LiveCapture {
             tx,
+            gain,
             current: None,
             sample_rate: 0,
             frames: 0,
+            peak: 0.0,
             waveform: Vec::new(),
             bin_size: 1,
             bin_count: 0,
@@ -653,7 +661,7 @@ impl Recorder {
             .cloned()
             .collect();
         if let Some(session) = active.as_ref() {
-            let live = session
+            let mut live = session
                 .shared
                 .lock()
                 .map_err(|_| "Recording state lock is poisoned.")?;
@@ -669,6 +677,7 @@ impl Recorder {
                 cue_id: live.current.as_ref().map(|take| take.target.cue_id.clone()),
                 sample_rate: live.sample_rate,
                 frames: live.frames,
+                peak: std::mem::take(&mut live.peak),
                 waveform,
                 error: live.error.clone(),
                 jobs,
@@ -679,6 +688,7 @@ impl Recorder {
                 cue_id: None,
                 sample_rate: 0,
                 frames: 0,
+                peak: 0.0,
                 waveform: Vec::new(),
                 error: None,
                 jobs,
@@ -691,6 +701,8 @@ impl Recorder {
 pub async fn start_recording(
     app: tauri::AppHandle,
     recorder: State<'_, Recorder>,
+    monitor: State<'_, Arc<crate::monitor::Monitor>>,
+    gain: State<'_, devices::InputGain>,
     player: State<'_, crate::playback::Player>,
     target: CaptureTarget,
     keyboard: bool,
@@ -700,9 +712,16 @@ pub async fn start_recording(
     }
     let settings = devices::get_audio_settings(app)?;
     let recorder = recorder.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || recorder.start(settings, target, keyboard))
-        .await
-        .map_err(|e| format!("Cannot start recording worker: {e}"))?
+    let monitor = Arc::clone(monitor.inner());
+    let gain = gain.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        monitor.with_stopped(|| {
+            devices::apply_saved_gain(&gain, &settings)?;
+            recorder.start(settings, target, keyboard, gain)
+        })
+    })
+    .await
+    .map_err(|e| format!("Cannot start recording worker: {e}"))?
 }
 
 #[tauri::command]
@@ -797,9 +816,11 @@ mod tests {
     fn shared(tx: SyncSender<WriteMessage>) -> Arc<Mutex<LiveCapture>> {
         Arc::new(Mutex::new(LiveCapture {
             tx,
+            gain: devices::InputGain::default(),
             current: None,
             sample_rate: 16_000,
             frames: 0,
+            peak: 0.0,
             waveform: Vec::new(),
             bin_size: 160,
             bin_count: 0,
@@ -833,6 +854,56 @@ mod tests {
         let live = shared.lock().unwrap();
         assert!(live.error.as_deref().unwrap().contains("could not keep up"));
         assert_eq!(live.frames, 100);
+    }
+
+    #[test]
+    fn input_peak_covers_all_samples_between_status_reads() {
+        let (tx, _rx) = mpsc::sync_channel(4);
+        let shared = shared(tx);
+        let (stop, _stop_rx) = mpsc::channel();
+        let recorder = Recorder::default();
+        *recorder.active.lock().unwrap() = Some(Session {
+            shared: Arc::clone(&shared),
+            stop,
+        });
+        {
+            let mut live = shared.lock().unwrap();
+            live.append_waveform(&[0.1, -0.8, 0.2]);
+            live.append_waveform(&[0.3]);
+        }
+        assert!((recorder.status().unwrap().peak - 0.8).abs() < 0.0001);
+        assert_eq!(recorder.status().unwrap().peak, 0.0);
+    }
+
+    #[test]
+    fn software_gain_is_applied_to_staged_audio_and_meter() {
+        let (tx, rx) = mpsc::sync_channel(4);
+        let shared = shared(tx);
+        let take = ActiveTake {
+            id: Uuid::new_v4(),
+            keyboard_start: false,
+            target: CaptureTarget {
+                project_path: "/tmp/example".into(),
+                list_id: Uuid::new_v4(),
+                cue_id: "one".into(),
+                subfolder: "".into(),
+                filename: "one".into(),
+                suffix: Default::default(),
+                threshold_db: -40.0,
+            },
+        };
+        {
+            let mut live = shared.lock().unwrap();
+            live.gain.set_db(6.0).unwrap();
+            live.reset(Some(take));
+        }
+        input_callback(&[0.2_f32, -0.3], 1, &shared);
+        let WriteMessage::Samples { values, .. } = rx.recv().unwrap() else {
+            panic!("Expected samples")
+        };
+        let multiplier = 10_f32.powf(6.0 / 20.0);
+        assert!((values[0] - 0.2 * multiplier).abs() < 0.0001);
+        assert!((shared.lock().unwrap().peak - 0.3 * multiplier).abs() < 0.0001);
     }
 
     #[test]

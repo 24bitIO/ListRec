@@ -3,7 +3,9 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
-use tauri::Manager;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use tauri::{Manager, State};
 use uuid::Uuid;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -12,6 +14,36 @@ pub struct DeviceSettings {
     pub input: Option<String>,
     pub output: Option<String>,
     pub shortcuts: Shortcuts,
+    pub input_gain_db: f32,
+}
+
+#[derive(Clone)]
+pub struct InputGain(Arc<AtomicU32>);
+
+impl Default for InputGain {
+    fn default() -> Self {
+        Self(Arc::new(AtomicU32::new(1.0_f32.to_bits())))
+    }
+}
+
+impl InputGain {
+    pub fn linear(&self) -> f32 {
+        f32::from_bits(self.0.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn set_db(&self, db: f32) -> Result<(), String> {
+        validate_gain(db)?;
+        self.0
+            .store(10_f32.powf(db / 20.0).to_bits(), Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+fn validate_gain(db: f32) -> Result<(), String> {
+    if !db.is_finite() || !(-24.0..=24.0).contains(&db) {
+        return Err("Input gain must be between -24 and +24 dB.".into());
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -90,10 +122,14 @@ fn load(path: &Path) -> Result<DeviceSettings, String> {
         Ok(_) => {}
     }
     let data = fs::read(path).map_err(|e| format!("Cannot read audio settings: {e}"))?;
-    serde_json::from_slice(&data).map_err(|e| format!("Invalid audio settings: {e}"))
+    let settings: DeviceSettings =
+        serde_json::from_slice(&data).map_err(|e| format!("Invalid audio settings: {e}"))?;
+    validate_gain(settings.input_gain_db)?;
+    Ok(settings)
 }
 
 fn save(path: &Path, settings: &DeviceSettings) -> Result<(), String> {
+    validate_gain(settings.input_gain_db)?;
     let shortcuts = [
         &settings.shortcuts.retake,
         &settings.shortcuts.accept_another,
@@ -157,6 +193,24 @@ fn settings_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
 #[tauri::command]
 pub fn get_audio_settings(app: tauri::AppHandle) -> Result<DeviceSettings, String> {
     load(&settings_path(&app)?)
+}
+
+#[tauri::command]
+pub fn set_input_gain(
+    app: tauri::AppHandle,
+    gain: State<'_, InputGain>,
+    gain_db: f32,
+) -> Result<(), String> {
+    validate_gain(gain_db)?;
+    let path = settings_path(&app)?;
+    let mut settings = load(&path)?;
+    settings.input_gain_db = gain_db;
+    save(&path, &settings)?;
+    gain.set_db(gain_db)
+}
+
+pub fn apply_saved_gain(gain: &InputGain, settings: &DeviceSettings) -> Result<(), String> {
+    gain.set_db(settings.input_gain_db)
 }
 
 #[tauri::command]
@@ -228,11 +282,24 @@ mod tests {
             input: Some("coreaudio:input".into()),
             output: Some("coreaudio:output".into()),
             shortcuts: Shortcuts::default(),
+            input_gain_db: 6.0,
         };
         save(&path, &saved).unwrap();
         let loaded = load(&path).unwrap();
         assert_eq!(loaded.input, saved.input);
         assert_eq!(loaded.output, saved.output);
+        assert_eq!(loaded.input_gain_db, 6.0);
+    }
+
+    #[test]
+    fn input_gain_is_bounded_and_defaults_for_existing_settings() {
+        let settings: DeviceSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.input_gain_db, 0.0);
+        let gain = InputGain::default();
+        gain.set_db(6.0).unwrap();
+        assert!((gain.linear() - 10_f32.powf(6.0 / 20.0)).abs() < 0.0001);
+        assert!(gain.set_db(25.0).is_err());
+        assert!(gain.set_db(f32::NAN).is_err());
     }
 
     #[test]

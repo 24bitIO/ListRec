@@ -92,6 +92,16 @@ pub struct Take {
     pub edit: EditPoints,
     #[serde(default)]
     pub keyboard_activity_excluded: bool,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub warnings_acknowledged: bool,
+}
+
+#[derive(Deserialize)]
+pub struct WarningTarget {
+    cue_id: String,
+    take_id: Uuid,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -985,6 +995,52 @@ pub fn set_take_selection(
 }
 
 #[tauri::command]
+pub fn clear_take_warnings(
+    project_path: String,
+    list_id: Uuid,
+    targets: Vec<WarningTarget>,
+) -> Result<CueListData, String> {
+    if targets.is_empty() {
+        return Err("No take warnings were selected.".into());
+    }
+    let _guard = lock_project()?;
+    let root = project_dir(&project_path)?;
+    let mut project = load(&root)?;
+    let list = project
+        .lists
+        .iter_mut()
+        .find(|list| list.id == list_id)
+        .ok_or("Cue list not found.")?;
+    let cues = cues_for_list(&root, list)?;
+    for target in &targets {
+        let cue = cues
+            .cues
+            .iter()
+            .find(|cue| cue.id == target.cue_id)
+            .ok_or("Cue is no longer present in the CSV.")?;
+        if !cue.state.takes.iter().any(|take| take.id == target.take_id) {
+            return Err("Take does not belong to this cue.".into());
+        }
+    }
+    for target in targets {
+        let take = list
+            .cues
+            .get_mut(&target.cue_id)
+            .and_then(|state| {
+                state
+                    .takes
+                    .iter_mut()
+                    .find(|take| take.id == target.take_id)
+            })
+            .ok_or("Take no longer exists.")?;
+        take.warnings_acknowledged = true;
+    }
+    let result = cues_for_list(&root, list)?;
+    save(&root, &project)?;
+    Ok(result)
+}
+
+#[tauri::command]
 pub fn set_take_edit(
     project_path: String,
     list_id: Uuid,
@@ -1413,6 +1469,8 @@ pub fn finish_take(target: &CaptureTarget, id: Uuid) -> Result<CompletedTake, St
             frames,
             edit,
             keyboard_activity_excluded,
+            warnings: warnings.clone(),
+            warnings_acknowledged: false,
         });
         state.pending.retain(|item| item.id != id);
         save(&root, &project).map_err(|e| {
@@ -1670,6 +1728,16 @@ fn export_plan(
     mode: ExportMode,
     destination: Option<&str>,
 ) -> Result<ExportPlan, String> {
+    export_plan_for_cues(project_path, list_id, mode, destination, None)
+}
+
+fn export_plan_for_cues(
+    project_path: &str,
+    list_id: Uuid,
+    mode: ExportMode,
+    destination: Option<&str>,
+    cue_ids: Option<&[String]>,
+) -> Result<ExportPlan, String> {
     let _guard = lock_project()?;
     let root = project_dir(project_path)?;
     let mut project = load(&root)?;
@@ -1689,14 +1757,14 @@ fn export_plan(
         }
         ExportMode::Selected => {
             let destination =
-                project_dir(destination.ok_or("Choose a destination for selected takes.")?)?;
+                project_dir(destination.ok_or("Choose a destination for flagged takes.")?)?;
             let canonical = fs::canonicalize(&destination)
                 .map_err(|e| message("Cannot resolve export destination", e))?;
             let project_root =
                 fs::canonicalize(&root).map_err(|e| message("Cannot resolve project folder", e))?;
             if canonical.starts_with(&project_root) || project_root.starts_with(&canonical) {
                 return Err(
-                    "Choose a destination separate from the project folder for selected takes."
+                    "Choose a destination separate from the project folder for flagged takes."
                         .into(),
                 );
             }
@@ -1704,10 +1772,22 @@ fn export_plan(
         }
     };
     let data = cues_for_list(&root, list)?;
+    if let Some(ids) = cue_ids {
+        if ids.is_empty()
+            || ids
+                .iter()
+                .any(|id| !data.cues.iter().any(|cue| &cue.id == id))
+        {
+            return Err("Select one or more cues that are still present in the CSV.".into());
+        }
+    }
     let mut jobs = Vec::new();
     let mut skipped = Vec::new();
     let mut paths = HashSet::new();
     for cue in data.cues {
+        if cue_ids.is_some_and(|ids| !ids.contains(&cue.id)) {
+            continue;
+        }
         let takes: Vec<_> = match mode {
             ExportMode::Numbered => cue.state.takes.iter().collect(),
             ExportMode::Selected => cue
@@ -1834,6 +1914,21 @@ pub fn preview_export(
     )?)
 }
 
+#[tauri::command]
+pub fn preview_export_cues(
+    project_path: String,
+    list_id: Uuid,
+    cue_ids: Vec<String>,
+) -> Result<ExportPreview, String> {
+    inspect_export(&export_plan_for_cues(
+        &project_path,
+        list_id,
+        ExportMode::Numbered,
+        None,
+        Some(&cue_ids),
+    )?)
+}
+
 fn run_export(
     project_path: &str,
     list_id: Uuid,
@@ -1845,7 +1940,33 @@ fn run_export(
     expected_identities: Vec<String>,
     expected_skipped: Vec<String>,
 ) -> Result<ExportResult, String> {
-    let plan = export_plan(project_path, list_id, mode, destination)?;
+    run_export_for_cues(
+        project_path,
+        list_id,
+        mode,
+        destination,
+        format,
+        confirmed_conflicts,
+        expected_destinations,
+        expected_identities,
+        expected_skipped,
+        None,
+    )
+}
+
+fn run_export_for_cues(
+    project_path: &str,
+    list_id: Uuid,
+    mode: ExportMode,
+    destination: Option<&str>,
+    format: audio::ExportFormat,
+    confirmed_conflicts: Vec<String>,
+    expected_destinations: Vec<String>,
+    expected_identities: Vec<String>,
+    expected_skipped: Vec<String>,
+    cue_ids: Option<&[String]>,
+) -> Result<ExportResult, String> {
+    let plan = export_plan_for_cues(project_path, list_id, mode, destination, cue_ids)?;
     let preview = inspect_export(&plan)?;
     let approved: HashSet<_> = confirmed_conflicts.into_iter().collect();
     if preview.destinations != expected_destinations
@@ -1920,6 +2041,35 @@ fn run_export(
         }
     }
     Ok(result)
+}
+
+#[tauri::command]
+pub async fn export_selected_cues(
+    project_path: String,
+    list_id: Uuid,
+    cue_ids: Vec<String>,
+    format: audio::ExportFormat,
+    confirmed_conflicts: Vec<String>,
+    expected_destinations: Vec<String>,
+    expected_identities: Vec<String>,
+    expected_skipped: Vec<String>,
+) -> Result<ExportResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        run_export_for_cues(
+            &project_path,
+            list_id,
+            ExportMode::Numbered,
+            None,
+            format,
+            confirmed_conflicts,
+            expected_destinations,
+            expected_identities,
+            expected_skipped,
+            Some(&cue_ids),
+        )
+    })
+    .await
+    .map_err(|e| format!("Export worker failed: {e}"))?
 }
 
 #[tauri::command]
@@ -2615,6 +2765,206 @@ mod tests {
     }
 
     #[test]
+    fn saved_take_warnings_survive_reopening_and_old_takes_load() {
+        let temp = tempfile::tempdir().unwrap();
+        let csv = temp.path().join("cues.csv");
+        fs::write(&csv, "id,file\none,hello\n").unwrap();
+        let project =
+            create_project(temp.path().to_str().unwrap().into(), "Project".into()).unwrap();
+        let project = import_csv(project.path, csv.to_str().unwrap().into(), true).unwrap();
+        let list_id = project.project.lists[0].id;
+        set_mapping(
+            project.path.clone(),
+            list_id,
+            Mapping {
+                id: Some(0),
+                prompt: None,
+                filename: Some(1),
+                subfolder: None,
+            },
+        )
+        .unwrap();
+        let target = CaptureTarget {
+            project_path: project.path.clone(),
+            list_id,
+            cue_id: "one".into(),
+            subfolder: "".into(),
+            filename: "hello".into(),
+            suffix: TakeSuffix::default(),
+            threshold_db: default_threshold(),
+        };
+        let id = Uuid::new_v4();
+        let mut raw = prepare_take(target.clone(), id, 16_000, false).unwrap();
+        for _ in 0..1600 {
+            raw.write_all(&0.02_f32.to_le_bytes()).unwrap();
+        }
+        drop(raw);
+        assert_eq!(
+            finish_take(&target, id).unwrap().warnings,
+            ["The take is very quiet."]
+        );
+        let cues = list_cues(project.path, list_id).unwrap();
+        let take = &cues.cues[0].state.takes[0];
+        assert_eq!(take.warnings, ["The take is very quiet."]);
+        let mut old = serde_json::to_value(take).unwrap();
+        old.as_object_mut().unwrap().remove("warnings");
+        old.as_object_mut().unwrap().remove("warnings_acknowledged");
+        let old_take = serde_json::from_value::<Take>(old).unwrap();
+        assert!(old_take.warnings.is_empty());
+        assert!(!old_take.warnings_acknowledged);
+    }
+
+    #[test]
+    fn clearing_take_warnings_is_selective_persistent_and_atomic() {
+        let temp = tempfile::tempdir().unwrap();
+        let csv = temp.path().join("cues.csv");
+        fs::write(&csv, "id,file\none,hello\ntwo,goodbye\n").unwrap();
+        let project =
+            create_project(temp.path().to_str().unwrap().into(), "Project".into()).unwrap();
+        let project = import_csv(project.path, csv.to_str().unwrap().into(), true).unwrap();
+        let list_id = project.project.lists[0].id;
+        set_mapping(
+            project.path.clone(),
+            list_id,
+            Mapping {
+                id: Some(0),
+                prompt: None,
+                filename: Some(1),
+                subfolder: None,
+            },
+        )
+        .unwrap();
+        let mut ids = Vec::new();
+        for (cue, filename) in [("one", "hello"), ("one", "hello"), ("two", "goodbye")] {
+            let target = CaptureTarget {
+                project_path: project.path.clone(),
+                list_id,
+                cue_id: cue.into(),
+                subfolder: "".into(),
+                filename: filename.into(),
+                suffix: TakeSuffix::default(),
+                threshold_db: default_threshold(),
+            };
+            let id = Uuid::new_v4();
+            let mut raw = prepare_take(target.clone(), id, 16_000, false).unwrap();
+            for _ in 0..1600 {
+                raw.write_all(&0.02_f32.to_le_bytes()).unwrap();
+            }
+            drop(raw);
+            finish_take(&target, id).unwrap();
+            ids.push(id);
+        }
+        let target = |cue: &str, take_id| WarningTarget {
+            cue_id: cue.into(),
+            take_id,
+        };
+        assert!(
+            clear_take_warnings(
+                project.path.clone(),
+                list_id,
+                vec![target("one", ids[0]), target("one", ids[2])],
+            )
+            .is_err()
+        );
+        assert!(
+            !list_cues(project.path.clone(), list_id).unwrap().cues[0]
+                .state
+                .takes[0]
+                .warnings_acknowledged
+        );
+        clear_take_warnings(
+            project.path.clone(),
+            list_id,
+            vec![target("one", ids[0]), target("two", ids[2])],
+        )
+        .unwrap();
+        let reopened = open_project(project.path.clone()).unwrap();
+        let cues = list_cues(reopened.path, list_id).unwrap();
+        assert!(cues.cues[0].state.takes[0].warnings_acknowledged);
+        assert!(!cues.cues[0].state.takes[1].warnings_acknowledged);
+        assert!(cues.cues[1].state.takes[0].warnings_acknowledged);
+        assert_eq!(
+            cues.cues[0].state.takes[0].warnings,
+            ["The take is very quiet."]
+        );
+        assert!(
+            tauri::async_runtime::block_on(check_take_files(project.path, list_id))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn exports_all_takes_only_for_chosen_cues() {
+        let temp = tempfile::tempdir().unwrap();
+        let csv = temp.path().join("cues.csv");
+        fs::write(&csv, "id,file\none,hello\ntwo,goodbye\n").unwrap();
+        let project =
+            create_project(temp.path().to_str().unwrap().into(), "Project".into()).unwrap();
+        let project = import_csv(project.path, csv.to_str().unwrap().into(), true).unwrap();
+        let list_id = project.project.lists[0].id;
+        set_mapping(
+            project.path.clone(),
+            list_id,
+            Mapping {
+                id: Some(0),
+                prompt: None,
+                filename: Some(1),
+                subfolder: None,
+            },
+        )
+        .unwrap();
+        for (cue_id, filename, count) in [("one", "hello", 2), ("two", "goodbye", 1)] {
+            let target = CaptureTarget {
+                project_path: project.path.clone(),
+                list_id,
+                cue_id: cue_id.into(),
+                subfolder: "".into(),
+                filename: filename.into(),
+                suffix: TakeSuffix::default(),
+                threshold_db: default_threshold(),
+            };
+            for _ in 0..count {
+                let id = Uuid::new_v4();
+                let mut raw = prepare_take(target.clone(), id, 16_000, false).unwrap();
+                for _ in 0..1600 {
+                    raw.write_all(&0.5_f32.to_le_bytes()).unwrap();
+                }
+                drop(raw);
+                finish_take(&target, id).unwrap();
+            }
+        }
+        let ids = vec!["one".to_string()];
+        let preview = preview_export_cues(project.path.clone(), list_id, ids.clone()).unwrap();
+        assert_eq!(preview.destinations.len(), 2);
+        assert!(
+            preview
+                .destinations
+                .iter()
+                .all(|path| path.contains("hello"))
+        );
+        assert!(preview.skipped.is_empty());
+        let result = tauri::async_runtime::block_on(export_selected_cues(
+            project.path.clone(),
+            list_id,
+            ids,
+            audio::ExportFormat::Playwrite,
+            preview.conflicts,
+            preview.destinations,
+            preview.identities,
+            preview.skipped,
+        ))
+        .unwrap();
+        assert_eq!(result.exported, 2);
+        assert!(result.failures.is_empty());
+        assert!(
+            !Path::new(&project.path)
+                .join("Exports/cues/goodbye-T01.wav")
+                .exists()
+        );
+    }
+
+    #[test]
     fn exports_selected_and_numbered_takes_without_changing_sources() {
         let temp = tempfile::tempdir().unwrap();
         let csv = temp.path().join("cues.csv");
@@ -2770,6 +3120,52 @@ mod tests {
         )
         .unwrap();
         assert!(preview.destinations[0].ends_with("/words/hello-T01.wav"));
+        let selected_ids = vec!["one".to_string()];
+        let selected_preview =
+            preview_export_cues(project.path.clone(), list_id, selected_ids.clone()).unwrap();
+        assert_eq!(selected_preview.destinations, preview.destinations);
+        assert!(selected_preview.skipped.is_empty());
+        let empty_cue =
+            preview_export_cues(project.path.clone(), list_id, vec!["two".into()]).unwrap();
+        assert!(empty_cue.destinations.is_empty());
+        assert_eq!(empty_cue.skipped, ["two"]);
+        assert!(preview_export_cues(project.path.clone(), list_id, vec![]).is_err());
+        assert!(
+            preview_export_cues(project.path.clone(), list_id, vec!["missing".into()]).is_err()
+        );
+        assert!(
+            run_export_for_cues(
+                &project.path,
+                list_id,
+                ExportMode::Numbered,
+                None,
+                audio::ExportFormat::HighQuality,
+                selected_preview.conflicts.clone(),
+                selected_preview.destinations.clone(),
+                selected_preview.identities.clone(),
+                selected_preview.skipped.clone(),
+                Some(&["two".into()]),
+            )
+            .is_err()
+        );
+        let selected_result = run_export_for_cues(
+            &project.path,
+            list_id,
+            ExportMode::Numbered,
+            None,
+            audio::ExportFormat::HighQuality,
+            selected_preview.conflicts,
+            selected_preview.destinations,
+            selected_preview.identities,
+            selected_preview.skipped,
+            Some(&selected_ids),
+        )
+        .unwrap();
+        assert_eq!(selected_result.exported, 1);
+        let preview = inspect_export(
+            &export_plan(&project.path, list_id, ExportMode::Numbered, None).unwrap(),
+        )
+        .unwrap();
         let result = run_export(
             &project.path,
             list_id,

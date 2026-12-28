@@ -293,7 +293,7 @@ pub fn analyse_with_guards(
         return Err("WAV data is incomplete.".into());
     }
     let padding = u64::from(sample_rate) * 80 / 1000;
-    let fade = u64::from(sample_rate) * 8 / 1000;
+    let fade = u64::from(sample_rate) * 30 / 1000;
     let suggested = speech_start.map(|speech_start| {
         let start = speech_start.saturating_sub(padding).max(guard_start);
         let end = (speech_end + padding).min(guard_end);
@@ -571,9 +571,24 @@ mod tests {
         assert!(edit.end > 10_000);
         assert!(edit.fade_in_end <= 4_000);
         assert!(edit.fade_out_start >= 10_000);
+        assert_eq!(edit.fade_in_end - edit.start, 480);
+        assert_eq!(edit.end - edit.fade_out_start, 480);
         assert_eq!(analysis.frames, values.len() as u64);
         assert_eq!(analysis.waveform.len(), 100);
         assert_eq!(hound::WavReader::open(path).unwrap().duration(), 16_000);
+    }
+
+    #[test]
+    fn default_fades_do_not_extend_into_detected_speech() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("speech.wav");
+        let mut values = vec![0.0; 16_000];
+        values[..8_000].fill(0.5);
+        source(&path, 16_000, &values);
+        let edit = analyse(&path, -35.0, 100).unwrap().suggested.unwrap();
+        assert_eq!(edit.start, 0);
+        assert_eq!(edit.fade_in_end, 0);
+        assert_eq!(edit.end - edit.fade_out_start, 480);
     }
 
     #[test]
