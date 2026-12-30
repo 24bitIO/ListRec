@@ -1,4 +1,4 @@
-# List Rec
+# CueFlow
 
 A work-in-progress macOS desktop app for recording CSV cue lists, built with Tauri, Rust and Svelte. Recordings stay on the local machine.
 
@@ -40,3 +40,5 @@ npm test
 npm run build
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
+
+The app icon uses Lucide's ISC-licensed `mic` icon. Regenerate the platform icons from `static/cueflow-icon.svg` with `npm run tauri -- icon static/cueflow-icon.svg`.
