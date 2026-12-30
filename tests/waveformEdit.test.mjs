@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
-import { boundaryLimits, moveBoundary } from "../src/lib/waveformEdit.ts";
+import { adjustFade, boundaryLimits, moveBoundary } from "../src/lib/waveformEdit.ts";
 
 test("moving either boundary preserves fade lengths and clamps to the available audio", () => {
   const edit = { start: 10, fade_in_end: 20, fade_out_start: 80, end: 100 };
@@ -17,4 +17,14 @@ test("zero-length fades cannot collapse the selected interval", () => {
   assert.deepEqual(boundaryLimits(edit, 100, "end"), { min: 11, max: 100 });
   assert.equal(moveBoundary(edit, 100, "start", 100).start, 19);
   assert.equal(moveBoundary(edit, 100, "end", 0).end, 11);
+});
+
+test("fade duration adjustments preserve boundaries and clamp between zero and the other fade", () => {
+  const edit = { start: 10, fade_in_end: 20, fade_out_start: 80, end: 100 };
+  assert.deepEqual(adjustFade(edit, "start", 5), { ...edit, fade_in_end: 25 });
+  assert.deepEqual(adjustFade(edit, "start", -50), { ...edit, fade_in_end: 10 });
+  assert.deepEqual(adjustFade(edit, "start", 100), { ...edit, fade_in_end: 80 });
+  assert.deepEqual(adjustFade(edit, "end", -5), { ...edit, fade_out_start: 75 });
+  assert.deepEqual(adjustFade(edit, "end", 50), { ...edit, fade_out_start: 100 });
+  assert.deepEqual(adjustFade(edit, "end", -100), { ...edit, fade_out_start: 20 });
 });

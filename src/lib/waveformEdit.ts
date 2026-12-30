@@ -18,3 +18,10 @@ export function moveBoundary(edit: EditPoints, frames: number, boundary: Boundar
   }
   return { ...edit, end: value, fade_out_start: value - (edit.end - edit.fade_out_start) };
 }
+
+export function adjustFade(edit: EditPoints, boundary: Boundary, delta: number): EditPoints {
+  if (boundary === "start") {
+    return { ...edit, fade_in_end: Math.max(edit.start, Math.min(edit.fade_out_start, edit.fade_in_end + delta)) };
+  }
+  return { ...edit, fade_out_start: Math.max(edit.fade_in_end, Math.min(edit.end, edit.fade_out_start + delta)) };
+}

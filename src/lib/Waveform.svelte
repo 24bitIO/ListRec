@@ -29,21 +29,6 @@
     if (drag?.pointer === event.pointerId) drag = null;
   }
 
-  function handleKey(event: KeyboardEvent, handle: Handle) {
-    if (disabled) return;
-    const step = Math.max(1, Math.round(sampleRate * (event.shiftKey ? 0.1 : 0.01)));
-    let value: number;
-    switch (event.key) {
-      case "ArrowLeft": case "ArrowDown": value = handle.value - step; break;
-      case "ArrowRight": case "ArrowUp": value = handle.value + step; break;
-      case "Home": value = handle.min; break;
-      case "End": value = handle.max; break;
-      default: return;
-    }
-    event.preventDefault();
-    event.stopPropagation();
-    onhandlechange?.(handle.id, value);
-  }
 </script>
 
 <div class="track" bind:this={track}>
@@ -71,8 +56,7 @@
     aria-valuetext={`${(handle.value / sampleRate).toFixed(3)} seconds`}
     aria-disabled={disabled} tabindex={disabled ? -1 : 0}
     onpointerdown={(event) => startDrag(event, handle)} onpointermove={dragHandle}
-    onpointerup={endDrag} onpointercancel={endDrag} onlostpointercapture={endDrag}
-    onkeydown={(event) => handleKey(event, handle)}>
+    onpointerup={endDrag} onpointercancel={endDrag} onlostpointercapture={endDrag}>
     <span aria-hidden="true"></span>
   </div>
 {/each}

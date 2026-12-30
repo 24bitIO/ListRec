@@ -23,3 +23,9 @@ export function selectCueIds(
   }
   return { ids: [clickedId], anchor: clickedId };
 }
+
+export function cueScrollOffset(rowTop: number, rowBottom: number, visibleTop: number, visibleBottom: number): number {
+  if (rowTop < visibleTop) return rowTop - visibleTop;
+  if (rowBottom > visibleBottom) return Math.min(rowTop - visibleTop, rowBottom - visibleBottom);
+  return 0;
+}

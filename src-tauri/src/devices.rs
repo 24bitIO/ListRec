@@ -8,13 +8,27 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use tauri::{Manager, State};
 use uuid::Uuid;
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DeviceSettings {
     pub input: Option<String>,
     pub output: Option<String>,
     pub shortcuts: Shortcuts,
     pub input_gain_db: f32,
+    #[serde(default)]
+    pub shortcuts_version: u32,
+}
+
+impl Default for DeviceSettings {
+    fn default() -> Self {
+        Self {
+            input: None,
+            output: None,
+            shortcuts: Shortcuts::default(),
+            input_gain_db: 0.0,
+            shortcuts_version: 1,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -54,16 +68,22 @@ pub struct Shortcuts {
     pub accept_next: String,
     pub accept_stop: String,
     pub discard: String,
+    pub audition: String,
+    pub previous_cue: String,
+    pub next_cue: String,
 }
 
 impl Default for Shortcuts {
     fn default() -> Self {
         Self {
-            retake: "R".into(),
+            retake: "Backspace".into(),
             accept_another: "T".into(),
-            accept_next: "N".into(),
+            accept_next: "Space".into(),
             accept_stop: "S".into(),
             discard: "Escape".into(),
+            audition: "Enter".into(),
+            previous_cue: "ArrowUp".into(),
+            next_cue: "ArrowDown".into(),
         }
     }
 }
@@ -122,9 +142,14 @@ fn load(path: &Path) -> Result<DeviceSettings, String> {
         Ok(_) => {}
     }
     let data = fs::read(path).map_err(|e| format!("Cannot read audio settings: {e}"))?;
-    let settings: DeviceSettings =
+    let mut settings: DeviceSettings =
         serde_json::from_slice(&data).map_err(|e| format!("Invalid audio settings: {e}"))?;
     validate_gain(settings.input_gain_db)?;
+    if settings.shortcuts_version == 0 {
+        settings.shortcuts = Shortcuts::default();
+        settings.shortcuts_version = 1;
+        save(path, &settings)?;
+    }
     Ok(settings)
 }
 
@@ -136,16 +161,31 @@ fn save(path: &Path, settings: &DeviceSettings) -> Result<(), String> {
         &settings.shortcuts.accept_next,
         &settings.shortcuts.accept_stop,
         &settings.shortcuts.discard,
+        &settings.shortcuts.audition,
+        &settings.shortcuts.previous_cue,
+        &settings.shortcuts.next_cue,
+    ];
+    let waveform_keys = [
+        "ArrowLeft",
+        "ArrowRight",
+        "Meta+ArrowLeft",
+        "Meta+ArrowRight",
+        "Shift+ArrowLeft",
+        "Shift+ArrowRight",
+        "Meta+Shift+ArrowLeft",
+        "Meta+Shift+ArrowRight",
     ];
     if shortcuts
         .iter()
-        .any(|key| key.trim().is_empty() || key.len() > 80)
+        .any(|key| key.trim().is_empty() || key.len() > 80 || waveform_keys.contains(&key.as_str()))
         || shortcuts
             .iter()
             .enumerate()
             .any(|(index, key)| shortcuts[index + 1..].contains(key))
     {
-        return Err("Choose five different, non-empty keyboard shortcuts.".into());
+        return Err(
+            "Choose distinct, non-empty shortcuts that do not conflict with waveform keys.".into(),
+        );
     }
     let parent = path.parent().ok_or("Invalid audio settings location.")?;
     fs::create_dir_all(parent).map_err(|e| format!("Cannot create settings folder: {e}"))?;
@@ -283,6 +323,7 @@ mod tests {
             output: Some("coreaudio:output".into()),
             shortcuts: Shortcuts::default(),
             input_gain_db: 6.0,
+            shortcuts_version: 1,
         };
         save(&path, &saved).unwrap();
         let loaded = load(&path).unwrap();
@@ -303,53 +344,80 @@ mod tests {
     }
 
     #[test]
-    fn existing_shortcuts_default_discard_to_escape_and_allow_customization() {
+    fn existing_shortcuts_are_reset_once_and_other_settings_are_preserved() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("audio.json");
         fs::write(
             &path,
-            r#"{"shortcuts":{"retake":"R","accept_another":"T","accept_next":"N"}}"#,
+            r#"{"input":"test-input","input_gain_db":6,"shortcuts":{"retake":"Ctrl+R","accept_another":"T","accept_next":"N"}}"#,
         )
         .unwrap();
         let mut settings = load(&path).unwrap();
+        assert_eq!(settings.input.as_deref(), Some("test-input"));
+        assert_eq!(settings.input_gain_db, 6.0);
+        assert_eq!(settings.shortcuts.retake, "Backspace");
+        assert_eq!(settings.shortcuts.accept_next, "Space");
+        assert_eq!(settings.shortcuts.audition, "Enter");
+        assert_eq!(settings.shortcuts.previous_cue, "ArrowUp");
+        assert_eq!(settings.shortcuts.next_cue, "ArrowDown");
         assert_eq!(settings.shortcuts.discard, "Escape");
         assert_eq!(settings.shortcuts.accept_stop, "S");
         settings.shortcuts.discard = "Ctrl+D".into();
         save(&path, &settings).unwrap();
         assert_eq!(load(&path).unwrap().shortcuts.discard, "Ctrl+D");
+        assert_eq!(load(&path).unwrap().shortcuts_version, 1);
     }
 
     #[test]
     fn discard_shortcut_must_be_nonempty_and_distinct() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("audio.json");
-        for value in ["", "R", "T", "N", "S"] {
+        for value in [
+            "",
+            "Backspace",
+            "T",
+            "Space",
+            "S",
+            "Enter",
+            "ArrowUp",
+            "ArrowDown",
+            "ArrowLeft",
+            "Meta+ArrowRight",
+            "Shift+ArrowLeft",
+            "Shift+ArrowRight",
+            "Meta+Shift+ArrowLeft",
+            "Meta+Shift+ArrowRight",
+        ] {
             let mut settings = DeviceSettings::default();
             settings.shortcuts.discard = value.into();
-            assert!(
-                save(&path, &settings)
-                    .unwrap_err()
-                    .contains("five different")
-            );
+            assert!(save(&path, &settings).unwrap_err().contains("distinct"));
         }
     }
 
     #[test]
-    fn existing_shortcuts_default_stop_and_allow_customization() {
+    fn new_shortcuts_can_be_customized_and_must_be_distinct() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("audio.json");
-        fs::write(
-            &path,
-            r#"{"shortcuts":{"retake":"R","accept_another":"T","accept_next":"N","discard":"Escape"}}"#,
-        )
-        .unwrap();
-        let mut settings = load(&path).unwrap();
-        assert_eq!(settings.shortcuts.accept_stop, "S");
-        settings.shortcuts.accept_stop = "Ctrl+S".into();
+        let mut settings = DeviceSettings::default();
+        settings.shortcuts.audition = "Ctrl+P".into();
+        settings.shortcuts.previous_cue = "P".into();
+        settings.shortcuts.next_cue = "N".into();
         save(&path, &settings).unwrap();
-        assert_eq!(load(&path).unwrap().shortcuts.accept_stop, "Ctrl+S");
-        for value in ["", "R", "T", "N", "Escape"] {
-            settings.shortcuts.accept_stop = value.into();
+        let saved = load(&path).unwrap();
+        assert_eq!(saved.shortcuts.audition, "Ctrl+P");
+        assert_eq!(saved.shortcuts.previous_cue, "P");
+        assert_eq!(saved.shortcuts.next_cue, "N");
+        for value in [
+            "",
+            "Backspace",
+            "T",
+            "Space",
+            "Escape",
+            "P",
+            "N",
+            "Meta+ArrowLeft",
+        ] {
+            settings.shortcuts.audition = value.into();
             assert!(save(&path, &settings).is_err());
         }
     }

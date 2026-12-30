@@ -1668,6 +1668,8 @@ pub fn prepare_retry(
 pub enum ExportMode {
     Numbered,
     Selected,
+    Flagged,
+    FlaggedNumbered,
 }
 
 #[derive(Serialize)]
@@ -1683,6 +1685,15 @@ pub struct ExportResult {
     pub exported: usize,
     pub skipped: Vec<String>,
     pub failures: Vec<String>,
+    pub progress_error: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct ExportProgress {
+    pub completed: usize,
+    pub total: usize,
+    pub exported: usize,
+    pub failed: usize,
 }
 
 struct ExportJob {
@@ -1747,7 +1758,7 @@ fn export_plan_for_cues(
         .find(|list| list.id == list_id)
         .ok_or("Cue list not found.")?;
     let destination = match mode {
-        ExportMode::Numbered => {
+        ExportMode::Numbered | ExportMode::Flagged | ExportMode::FlaggedNumbered => {
             let stem = Path::new(&list.filename)
                 .file_stem()
                 .and_then(|value| value.to_str())
@@ -1796,6 +1807,19 @@ fn export_plan_for_cues(
                 .and_then(|id| cue.state.takes.iter().find(|take| take.id == id))
                 .into_iter()
                 .collect(),
+            ExportMode::Flagged | ExportMode::FlaggedNumbered => cue
+                .state
+                .selected_take
+                .and_then(|id| cue.state.takes.iter().find(|take| take.id == id))
+                .or_else(|| {
+                    if cue.state.takes.len() == 1 {
+                        cue.state.takes.first()
+                    } else {
+                        None
+                    }
+                })
+                .into_iter()
+                .collect(),
         };
         if takes.is_empty() {
             skipped.push(cue.id.clone());
@@ -1803,8 +1827,8 @@ fn export_plan_for_cues(
         }
         for take in takes {
             let relative = match mode {
-                ExportMode::Numbered => take.path.clone(),
-                ExportMode::Selected => unsuffixed_path(&cue)?,
+                ExportMode::Numbered | ExportMode::FlaggedNumbered => take.path.clone(),
+                ExportMode::Selected | ExportMode::Flagged => unsuffixed_path(&cue)?,
             };
             relative_parts(&relative, false)?;
             if !paths.insert(relative.to_lowercase()) {
@@ -1919,11 +1943,12 @@ pub fn preview_export_cues(
     project_path: String,
     list_id: Uuid,
     cue_ids: Vec<String>,
+    mode: ExportMode,
 ) -> Result<ExportPreview, String> {
     inspect_export(&export_plan_for_cues(
         &project_path,
         list_id,
-        ExportMode::Numbered,
+        mode,
         None,
         Some(&cue_ids),
     )?)
@@ -1939,6 +1964,7 @@ fn run_export(
     expected_destinations: Vec<String>,
     expected_identities: Vec<String>,
     expected_skipped: Vec<String>,
+    progress: Option<&tauri::ipc::Channel<ExportProgress>>,
 ) -> Result<ExportResult, String> {
     run_export_for_cues(
         project_path,
@@ -1951,6 +1977,7 @@ fn run_export(
         expected_identities,
         expected_skipped,
         None,
+        progress,
     )
 }
 
@@ -1965,6 +1992,7 @@ fn run_export_for_cues(
     expected_identities: Vec<String>,
     expected_skipped: Vec<String>,
     cue_ids: Option<&[String]>,
+    progress: Option<&tauri::ipc::Channel<ExportProgress>>,
 ) -> Result<ExportResult, String> {
     let plan = export_plan_for_cues(project_path, list_id, mode, destination, cue_ids)?;
     let preview = inspect_export(&plan)?;
@@ -1984,8 +2012,9 @@ fn run_export_for_cues(
         exported: 0,
         skipped: plan.skipped.clone(),
         failures: Vec::new(),
+        progress_error: None,
     };
-    for job in &plan.jobs {
+    for (index, job) in plan.jobs.iter().enumerate() {
         let outcome = (|| {
             let (path, exists) = export_destination(&plan.destination, &job.relative, true)?;
             if exists && !approved.contains(&path.to_string_lossy().into_owned()) {
@@ -2039,6 +2068,18 @@ fn run_export_for_cues(
             Ok(()) => result.exported += 1,
             Err(error) => result.failures.push(format!("{}: {error}", job.relative)),
         }
+        if let Some(channel) = progress {
+            if let Err(error) = channel.send(ExportProgress {
+                completed: index + 1,
+                total: plan.jobs.len(),
+                exported: result.exported,
+                failed: result.failures.len(),
+            }) {
+                result
+                    .progress_error
+                    .get_or_insert_with(|| error.to_string());
+            }
+        }
     }
     Ok(result)
 }
@@ -2048,17 +2089,19 @@ pub async fn export_selected_cues(
     project_path: String,
     list_id: Uuid,
     cue_ids: Vec<String>,
+    mode: ExportMode,
     format: audio::ExportFormat,
     confirmed_conflicts: Vec<String>,
     expected_destinations: Vec<String>,
     expected_identities: Vec<String>,
     expected_skipped: Vec<String>,
+    on_progress: tauri::ipc::Channel<ExportProgress>,
 ) -> Result<ExportResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         run_export_for_cues(
             &project_path,
             list_id,
-            ExportMode::Numbered,
+            mode,
             None,
             format,
             confirmed_conflicts,
@@ -2066,6 +2109,7 @@ pub async fn export_selected_cues(
             expected_identities,
             expected_skipped,
             Some(&cue_ids),
+            Some(&on_progress),
         )
     })
     .await
@@ -2083,6 +2127,7 @@ pub async fn export_takes(
     expected_destinations: Vec<String>,
     expected_identities: Vec<String>,
     expected_skipped: Vec<String>,
+    on_progress: tauri::ipc::Channel<ExportProgress>,
 ) -> Result<ExportResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         run_export(
@@ -2095,6 +2140,7 @@ pub async fn export_takes(
             expected_destinations,
             expected_identities,
             expected_skipped,
+            Some(&on_progress),
         )
     })
     .await
@@ -2898,7 +2944,11 @@ mod tests {
     fn exports_all_takes_only_for_chosen_cues() {
         let temp = tempfile::tempdir().unwrap();
         let csv = temp.path().join("cues.csv");
-        fs::write(&csv, "id,file\none,hello\ntwo,goodbye\n").unwrap();
+        fs::write(
+            &csv,
+            "id,file\none,hello\ntwo,goodbye\nthree,unflagged\nfour,empty\n",
+        )
+        .unwrap();
         let project =
             create_project(temp.path().to_str().unwrap().into(), "Project".into()).unwrap();
         let project = import_csv(project.path, csv.to_str().unwrap().into(), true).unwrap();
@@ -2914,7 +2964,11 @@ mod tests {
             },
         )
         .unwrap();
-        for (cue_id, filename, count) in [("one", "hello", 2), ("two", "goodbye", 1)] {
+        for (cue_id, filename, count) in [
+            ("one", "hello", 2),
+            ("two", "goodbye", 1),
+            ("three", "unflagged", 2),
+        ] {
             let target = CaptureTarget {
                 project_path: project.path.clone(),
                 list_id,
@@ -2934,8 +2988,169 @@ mod tests {
                 finish_take(&target, id).unwrap();
             }
         }
+        let cues = list_cues(project.path.clone(), list_id).unwrap();
+        let flagged_id = cues.cues[0].state.takes[1].id;
+        set_take_selection(
+            project.path.clone(),
+            list_id,
+            "one".into(),
+            Some(flagged_id),
+        )
+        .unwrap();
+
+        let flagged =
+            preview_export(project.path.clone(), list_id, ExportMode::Flagged, None).unwrap();
+        assert_eq!(flagged.destinations.len(), 2);
+        assert!(flagged.destinations[0].ends_with("/hello.wav"));
+        assert!(flagged.destinations[1].ends_with("/goodbye.wav"));
+        assert_eq!(flagged.skipped, ["three", "four"]);
+        assert!(flagged.identities[0].ends_with(&flagged_id.to_string()));
+
+        let suffixed = preview_export(
+            project.path.clone(),
+            list_id,
+            ExportMode::FlaggedNumbered,
+            None,
+        )
+        .unwrap();
+        assert!(suffixed.destinations[0].ends_with("/hello-T02.wav"));
+        assert!(suffixed.destinations[1].ends_with("/goodbye-T01.wav"));
+        assert_eq!(suffixed.identities, flagged.identities);
+        assert_eq!(suffixed.skipped, flagged.skipped);
+
+        let other_id = cues.cues[0].state.takes[0].id;
+        set_take_selection(project.path.clone(), list_id, "one".into(), Some(other_id)).unwrap();
+        assert!(
+            tauri::async_runtime::block_on(export_takes(
+                project.path.clone(),
+                list_id,
+                ExportMode::Flagged,
+                None,
+                audio::ExportFormat::Playwrite,
+                flagged.conflicts,
+                flagged.destinations,
+                flagged.identities,
+                flagged.skipped,
+                tauri::ipc::Channel::new(|_| Ok(())),
+            ))
+            .is_err()
+        );
+        set_take_selection(
+            project.path.clone(),
+            list_id,
+            "one".into(),
+            Some(flagged_id),
+        )
+        .unwrap();
+
+        let all =
+            preview_export(project.path.clone(), list_id, ExportMode::Numbered, None).unwrap();
+        assert_eq!(all.destinations.len(), 5);
+        assert_eq!(all.skipped, ["four"]);
+        let selected = vec!["two".into(), "three".into()];
+        let selected_flagged = preview_export_cues(
+            project.path.clone(),
+            list_id,
+            selected.clone(),
+            ExportMode::Flagged,
+        )
+        .unwrap();
+        assert_eq!(selected_flagged.destinations.len(), 1);
+        assert!(selected_flagged.destinations[0].ends_with("/goodbye.wav"));
+        assert_eq!(selected_flagged.skipped, ["three"]);
+        let selected_numbered = preview_export_cues(
+            project.path.clone(),
+            list_id,
+            selected.clone(),
+            ExportMode::Numbered,
+        )
+        .unwrap();
+        assert_eq!(selected_numbered.destinations.len(), 3);
+        assert!(selected_numbered.skipped.is_empty());
+        let result = tauri::async_runtime::block_on(export_selected_cues(
+            project.path.clone(),
+            list_id,
+            selected,
+            ExportMode::Flagged,
+            audio::ExportFormat::Playwrite,
+            selected_flagged.conflicts,
+            selected_flagged.destinations,
+            selected_flagged.identities,
+            selected_flagged.skipped,
+            tauri::ipc::Channel::new(|_| Ok(())),
+        ))
+        .unwrap();
+        assert_eq!(result.exported, 1);
+        assert_eq!(result.skipped, ["three"]);
+        assert!(result.failures.is_empty());
+        assert!(
+            Path::new(&project.path)
+                .join("Exports/cues/goodbye.wav")
+                .exists()
+        );
+        assert!(
+            !Path::new(&project.path)
+                .join("Exports/cues/hello.wav")
+                .exists()
+        );
+        let flagged =
+            preview_export(project.path.clone(), list_id, ExportMode::Flagged, None).unwrap();
+        let result = tauri::async_runtime::block_on(export_takes(
+            project.path.clone(),
+            list_id,
+            ExportMode::Flagged,
+            None,
+            audio::ExportFormat::Playwrite,
+            flagged.conflicts,
+            flagged.destinations,
+            flagged.identities,
+            flagged.skipped,
+            tauri::ipc::Channel::new(|_| Ok(())),
+        ))
+        .unwrap();
+        assert_eq!(result.exported, 2);
+        assert_eq!(result.skipped, ["three", "four"]);
+        assert!(result.failures.is_empty());
+        assert!(
+            Path::new(&project.path)
+                .join("Exports/cues/hello.wav")
+                .exists()
+        );
+        let suffixed = preview_export_cues(
+            project.path.clone(),
+            list_id,
+            vec!["one".into()],
+            ExportMode::FlaggedNumbered,
+        )
+        .unwrap();
+        let result = tauri::async_runtime::block_on(export_selected_cues(
+            project.path.clone(),
+            list_id,
+            vec!["one".into()],
+            ExportMode::FlaggedNumbered,
+            audio::ExportFormat::Playwrite,
+            suffixed.conflicts,
+            suffixed.destinations,
+            suffixed.identities,
+            suffixed.skipped,
+            tauri::ipc::Channel::new(|_| Ok(())),
+        ))
+        .unwrap();
+        assert_eq!(result.exported, 1);
+        assert!(result.failures.is_empty());
+        assert!(
+            Path::new(&project.path)
+                .join("Exports/cues/hello-T02.wav")
+                .exists()
+        );
         let ids = vec!["one".to_string()];
-        let preview = preview_export_cues(project.path.clone(), list_id, ids.clone()).unwrap();
+        let preview = preview_export_cues(
+            project.path.clone(),
+            list_id,
+            ids.clone(),
+            ExportMode::Numbered,
+        )
+        .unwrap();
         assert_eq!(preview.destinations.len(), 2);
         assert!(
             preview
@@ -2944,19 +3159,113 @@ mod tests {
                 .all(|path| path.contains("hello"))
         );
         assert!(preview.skipped.is_empty());
+        let progress = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let received = progress.clone();
+        let channel = tauri::ipc::Channel::new(move |message| {
+            if let tauri::ipc::InvokeResponseBody::Json(json) = message {
+                received
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::from_str::<serde_json::Value>(&json).unwrap());
+            }
+            Ok(())
+        });
         let result = tauri::async_runtime::block_on(export_selected_cues(
             project.path.clone(),
             list_id,
-            ids,
+            ids.clone(),
+            ExportMode::Numbered,
             audio::ExportFormat::Playwrite,
             preview.conflicts,
             preview.destinations,
             preview.identities,
             preview.skipped,
+            channel,
         ))
         .unwrap();
         assert_eq!(result.exported, 2);
         assert!(result.failures.is_empty());
+        assert!(result.progress_error.is_none());
+        assert_eq!(
+            *progress.lock().unwrap(),
+            [
+                serde_json::json!({"completed": 1, "total": 2, "exported": 1, "failed": 0}),
+                serde_json::json!({"completed": 2, "total": 2, "exported": 2, "failed": 0})
+            ]
+        );
+        fs::write(
+            Path::new(&project.path).join("Recordings/cues/hello-T02.wav"),
+            b"invalid wav",
+        )
+        .unwrap();
+        let preview = preview_export_cues(
+            project.path.clone(),
+            list_id,
+            ids.clone(),
+            ExportMode::Numbered,
+        )
+        .unwrap();
+        let progress = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let received = progress.clone();
+        let channel = tauri::ipc::Channel::new(move |message| {
+            if let tauri::ipc::InvokeResponseBody::Json(json) = message {
+                received
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::from_str::<serde_json::Value>(&json).unwrap());
+            }
+            Ok(())
+        });
+        let result = tauri::async_runtime::block_on(export_selected_cues(
+            project.path.clone(),
+            list_id,
+            ids.clone(),
+            ExportMode::Numbered,
+            audio::ExportFormat::Playwrite,
+            preview.conflicts,
+            preview.destinations,
+            preview.identities,
+            preview.skipped,
+            channel,
+        ))
+        .unwrap();
+        assert_eq!(result.exported, 1);
+        assert_eq!(result.failures.len(), 1);
+        assert_eq!(
+            *progress.lock().unwrap(),
+            [
+                serde_json::json!({"completed": 1, "total": 2, "exported": 1, "failed": 0}),
+                serde_json::json!({"completed": 2, "total": 2, "exported": 1, "failed": 1})
+            ]
+        );
+        let preview = preview_export_cues(
+            project.path.clone(),
+            list_id,
+            ids.clone(),
+            ExportMode::Numbered,
+        )
+        .unwrap();
+        let result = tauri::async_runtime::block_on(export_selected_cues(
+            project.path.clone(),
+            list_id,
+            ids,
+            ExportMode::Numbered,
+            audio::ExportFormat::Playwrite,
+            preview.conflicts,
+            preview.destinations,
+            preview.identities,
+            preview.skipped,
+            tauri::ipc::Channel::new(|_| Err(std::io::Error::other("progress unavailable").into())),
+        ))
+        .unwrap();
+        assert_eq!(result.exported, 1);
+        assert_eq!(result.failures.len(), 1);
+        assert!(
+            result
+                .progress_error
+                .unwrap()
+                .contains("progress unavailable")
+        );
         assert!(
             !Path::new(&project.path)
                 .join("Exports/cues/goodbye-T01.wav")
@@ -3038,6 +3347,7 @@ mod tests {
             preview.destinations,
             preview.identities,
             preview.skipped,
+            None,
         )
         .unwrap();
         assert_eq!(result.exported, 1);
@@ -3072,7 +3382,8 @@ mod tests {
                 vec![],
                 preview.destinations.clone(),
                 preview.identities.clone(),
-                preview.skipped.clone()
+                preview.skipped.clone(),
+                None,
             )
             .is_err()
         );
@@ -3086,6 +3397,7 @@ mod tests {
             preview.destinations.clone(),
             preview.identities.clone(),
             preview.skipped.clone(),
+            None,
         )
         .unwrap();
         assert_eq!(replaced.exported, 1);
@@ -3109,7 +3421,8 @@ mod tests {
                 preview.conflicts,
                 preview.destinations,
                 preview.identities,
-                preview.skipped
+                preview.skipped,
+                None,
             )
             .is_err()
         );
@@ -3121,17 +3434,36 @@ mod tests {
         .unwrap();
         assert!(preview.destinations[0].ends_with("/words/hello-T01.wav"));
         let selected_ids = vec!["one".to_string()];
-        let selected_preview =
-            preview_export_cues(project.path.clone(), list_id, selected_ids.clone()).unwrap();
+        let selected_preview = preview_export_cues(
+            project.path.clone(),
+            list_id,
+            selected_ids.clone(),
+            ExportMode::Numbered,
+        )
+        .unwrap();
         assert_eq!(selected_preview.destinations, preview.destinations);
         assert!(selected_preview.skipped.is_empty());
-        let empty_cue =
-            preview_export_cues(project.path.clone(), list_id, vec!["two".into()]).unwrap();
+        let empty_cue = preview_export_cues(
+            project.path.clone(),
+            list_id,
+            vec!["two".into()],
+            ExportMode::Numbered,
+        )
+        .unwrap();
         assert!(empty_cue.destinations.is_empty());
         assert_eq!(empty_cue.skipped, ["two"]);
-        assert!(preview_export_cues(project.path.clone(), list_id, vec![]).is_err());
         assert!(
-            preview_export_cues(project.path.clone(), list_id, vec!["missing".into()]).is_err()
+            preview_export_cues(project.path.clone(), list_id, vec![], ExportMode::Numbered)
+                .is_err()
+        );
+        assert!(
+            preview_export_cues(
+                project.path.clone(),
+                list_id,
+                vec!["missing".into()],
+                ExportMode::Numbered
+            )
+            .is_err()
         );
         assert!(
             run_export_for_cues(
@@ -3145,6 +3477,7 @@ mod tests {
                 selected_preview.identities.clone(),
                 selected_preview.skipped.clone(),
                 Some(&["two".into()]),
+                None,
             )
             .is_err()
         );
@@ -3159,6 +3492,7 @@ mod tests {
             selected_preview.identities,
             selected_preview.skipped,
             Some(&selected_ids),
+            None,
         )
         .unwrap();
         assert_eq!(selected_result.exported, 1);
@@ -3176,6 +3510,7 @@ mod tests {
             preview.destinations,
             preview.identities,
             preview.skipped,
+            None,
         )
         .unwrap();
         assert_eq!(result.exported, 1);

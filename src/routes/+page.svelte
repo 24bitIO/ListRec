@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { invoke } from "@tauri-apps/api/core";
+  import { Channel, invoke } from "@tauri-apps/api/core";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { confirm, open } from "@tauri-apps/plugin-dialog";
   import Activity from "@lucide/svelte/icons/activity";
@@ -38,14 +38,15 @@
   import Undo2 from "@lucide/svelte/icons/undo-2";
   import Upload from "@lucide/svelte/icons/upload";
   import X from "@lucide/svelte/icons/x";
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import NumberStepper from "../lib/NumberStepper.svelte";
   import Waveform from "../lib/Waveform.svelte";
   import { csvDropPath, isOverDropArea } from "../lib/csvDrop";
   import { abbreviateCueIds } from "../lib/cueIds";
-  import { selectCueIds } from "../lib/cueSelection";
+  import { cueScrollOffset, selectCueIds } from "../lib/cueSelection";
   import { meterDb, updatePeakHold, type PeakSample } from "../lib/inputMeter";
-  import { boundaryLimits, moveBoundary, type Boundary, type EditPoints } from "../lib/waveformEdit";
+  import { createWaveformKeyRepeat, defaultShortcuts, shortcutConflict as hasShortcutConflict, waveformShortcut, type Shortcuts } from "../lib/shortcuts";
+  import { adjustFade, boundaryLimits, moveBoundary, type Boundary, type EditPoints } from "../lib/waveformEdit";
   import { readWorkspaceState, writeWorkspaceState } from "../lib/workspaceState";
 
   type Mapping = {
@@ -75,8 +76,7 @@
   type MappingField = keyof Mapping;
   type AudioDevice = { id: string; name: string };
   type AudioDevices = { inputs: AudioDevice[]; outputs: AudioDevice[] };
-  type Shortcuts = { retake: string; accept_another: string; accept_next: string; accept_stop: string; discard: string };
-  type DeviceSettings = { input: string | null; output: string | null; shortcuts: Shortcuts; input_gain_db: number };
+  type DeviceSettings = { input: string | null; output: string | null; shortcuts: Shortcuts; input_gain_db: number; shortcuts_version: number };
   type Take = { id: string; index: number; path: string; sample_rate: number; frames: number; edit: EditPoints; keyboard_activity_excluded: boolean; warnings?: string[]; warnings_acknowledged?: boolean };
   type CueOverrides = { prompt: string | null; subfolder: string | null; filename: string | null };
   type PendingTake = { id: string; index: number; path: string; error: string | null; keyboard_start: boolean; keyboard_end: boolean };
@@ -91,8 +91,10 @@
   type Analysis = { sample_rate: number; frames: number; waveform: { min: number; max: number }[]; peak: number; clipped: boolean };
   type PlaybackStatus = { state: string; error: string | null };
   type ExportPreview = { destinations: string[]; conflicts: string[]; skipped: string[]; identities: string[] };
-  type ExportResult = { exported: number; skipped: string[]; failures: string[] };
-  type ExportRequest = { projectPath: string; listId: string; mode: "numbered" | "selected" | "cues"; destination: string | null; cueIds?: string[]; preview: ExportPreview };
+  type ExportResult = { exported: number; skipped: string[]; failures: string[]; progress_error: string | null };
+  type ExportProgress = { completed: number; total: number; exported: number; failed: number };
+  type ExportMode = "numbered" | "flagged" | "flagged_numbered";
+  type ExportRequest = { projectPath: string; listId: string; mode: ExportMode; cueIds?: string[]; preview: ExportPreview };
   type CleanupCandidate = { path: string; category: "orphaned" | "unrecognized"; fingerprint: string };
   type CleanupResult = { removed: number; failures: string[] };
   type MoveItem = { take_id: string; source: string; destination: string; conflict: boolean; unchanged: boolean };
@@ -139,7 +141,7 @@
   let promptEditEnabled = $state(false);
   let promptFontSize = $state(18);
   let listError = $state(false);
-  let shortcuts = $state<Shortcuts>({ retake: "R", accept_another: "T", accept_next: "N", accept_stop: "S", discard: "Escape" });
+  let shortcuts = $state<Shortcuts>({ ...defaultShortcuts });
   let capture = $state<CaptureStatus | null>(null);
   let monitor = $state<MonitorStatus>({ monitoring: false, peak: 0, error: null });
   let meterLevel = $state(0);
@@ -152,6 +154,8 @@
   let settingsDirty = $state(false);
   let viewedTakeId = $state("");
   let analysis = $state<Analysis | null>(null);
+  let previousWaveform = $state<Analysis["waveform"]>([]);
+  let failedTakeAnalysis = $state("");
   let edit = $state<EditPoints | null>(null);
   let editDirty = $state(false);
   let fadeInText = $state("");
@@ -159,7 +163,10 @@
   let fadeError = $state("");
   let playback = $state<PlaybackStatus>({ state: "idle", error: null });
   let exportFormat = $state<"playwrite" | "high_quality">("playwrite");
+  let exportFlaggedOnly = $state(true);
+  let exportSuffix = $state(false);
   let exportRequest = $state<ExportRequest | null>(null);
+  let exportProgress = $state<(ExportProgress & { status: "running" | "finished" | "failed" }) | null>(null);
   let cleanupCandidates = $state<CleanupCandidate[] | null>(null);
   let cleanupSelected = $state<string[]>([]);
   let movePreview = $state<MoveItem[] | null>(null);
@@ -171,6 +178,8 @@
   let validListIds = $state<string[] | null>(null);
   let listValidationErrors = $state<string[]>([]);
   let quickPreviewCueId = $state("");
+  let cueTable: HTMLDivElement | undefined = $state();
+  const waveformKeyRepeat = createWaveformKeyRepeat();
 
   let selected = $derived(project?.project.lists.find((list) => list.id === selectedId));
   let cueStatuses = $derived(new Map((cueData?.cues ?? []).map((cue) => [cue.id, cueStatus(cue)])));
@@ -187,9 +196,11 @@
   let playing = $derived(playback.state === "rendering" || playback.state === "playing");
   let importDisabled = $derived(!project || busy || cueDirty || editDirty || playing || recording);
   let navigationDisabled = $derived(busy || gainSaving || cueDirty || editDirty || playing || recording);
-  let shortcutConflict = $derived(new Set(Object.values(shortcuts)).size !== 5);
+  let shortcutConflict = $derived(hasShortcutConflict(shortcuts));
   let recordListValid = $derived(!!selected && validListIds?.includes(selected.id) && !listError);
   let viewedTake = $derived(currentCue?.state.takes.find((take) => take.id === viewedTakeId));
+  let automaticTake = $derived(currentCue?.state.takes.find((take) => take.id === currentCue?.state.selected_take) ?? currentCue?.state.takes.at(-1));
+  let loadingTake = $derived(!recording && !multiCue && !!automaticTake && !viewedTakeId && failedTakeAnalysis !== automaticTake.id);
   let validEdit = $derived(!fadeError && !!edit && !!viewedTake &&
     [edit.start, edit.fade_in_end, edit.fade_out_start, edit.end].every(Number.isSafeInteger) &&
     0 <= edit.start && edit.start < edit.end && edit.start <= edit.fade_in_end &&
@@ -296,6 +307,7 @@
     return () => {
       active = false;
       clearInterval(timer);
+      waveformKeyRepeat.stop();
       void dropListener.then((unlisten) => unlisten()).catch((reason) => {
         console.error("Cannot remove CSV drag-and-drop listener:", reason);
       });
@@ -356,7 +368,7 @@
     const isRecording = recording;
     if (!path || !listId || !cue || alreadyViewed || isRecording || multiCue) return;
     const take = cue.state.takes.find((item) => item.id === cue.state.selected_take) ?? cue.state.takes.at(-1);
-    if (!take) return;
+    if (!take || take.id === failedTakeAnalysis) return;
     let active = true;
     void invoke<Analysis>("analyse_take", { projectPath: path, listId, cueId: cue.id, takeId: take.id })
       .then((result) => {
@@ -364,7 +376,12 @@
         viewedTakeId = take.id;
         analysis = result;
         resetEdit(take);
-      }).catch((reason) => { if (active) error = `Cannot review take: ${String(reason)}`; });
+      }).catch((reason) => {
+        if (active) {
+          failedTakeAnalysis = take.id;
+          error = `Cannot review take: ${String(reason)}`;
+        }
+      });
     return () => { active = false; };
   });
 
@@ -462,6 +479,7 @@
   async function activateProject(opened: OpenProject, preferredListId: string | null) {
     project = opened;
     exportRequest = null;
+    exportProgress = null;
     cleanupCandidates = null;
     selectedId = "";
     selectedCueIds = [];
@@ -531,6 +549,7 @@
     }
     selectedId = list.id;
     exportRequest = null;
+    exportProgress = null;
     preview = data;
     mapping = { ...list.mapping };
     copyFrom = "";
@@ -685,7 +704,7 @@
       await invoke("stop_input_monitor");
       monitor = { monitoring: false, peak: 0, error: null };
       await invoke("set_audio_settings", {
-        settings: { input: inputDevice || null, output: outputDevice || null, shortcuts, input_gain_db: savedInputGainDb },
+        settings: { input: inputDevice || null, output: outputDevice || null, shortcuts, input_gain_db: savedInputGainDb, shortcuts_version: 1 },
       });
       deviceSettingsDirty = false;
       notice = "Audio devices saved.";
@@ -794,6 +813,8 @@
     selectionAnchor = cue.id;
     exportRequest = null;
     setCueFields(cue);
+    if (analysis) previousWaveform = analysis.waveform;
+    failedTakeAnalysis = "";
     viewedTakeId = "";
     analysis = null;
     edit = null;
@@ -874,15 +895,17 @@
     });
   }
 
-  async function saveEdit() {
-    await perform(async () => {
-      if (!project || !selected || !currentCue || !viewedTake || !edit || !validEdit) throw new Error("Enter valid trim and fade points.");
-      cueData = await invoke<CueListData>("set_take_edit", {
-        projectPath: project.path, listId: selected.id, cueId: currentCue.id, takeId: viewedTake.id, edit,
-      });
-      editDirty = false;
-      notice = "Take edit saved; source audio is unchanged.";
+  async function persistEdit() {
+    if (!project || !selected || !currentCue || !viewedTake || !edit || !validEdit) throw new Error("Enter valid trim and fade points.");
+    cueData = await invoke<CueListData>("set_take_edit", {
+      projectPath: project.path, listId: selected.id, cueId: currentCue.id, takeId: viewedTake.id, edit,
     });
+    editDirty = false;
+    notice = "Take edit saved; source audio is unchanged.";
+  }
+
+  async function saveEdit() {
+    await perform(persistEdit);
   }
 
   async function selectPreferred(takeId: string | null) {
@@ -942,18 +965,15 @@
     });
   }
 
-  async function previewExport(mode: "numbered" | "selected" | "cues") {
+  async function previewExport(selectedOnly: boolean) {
     await perform(async () => {
       if (!project || !selected) return;
-      let destination: string | null = null;
-      if (mode === "selected") {
-        destination = await open({ directory: true, multiple: false, title: "Choose flagged-take export folder" });
-        if (!destination) return;
-      }
-      const request = { projectPath: project.path, listId: selected.id, mode, destination, ...(mode === "cues" ? { cueIds: selectedCues.map((cue) => cue.id) } : {}) };
-      const preview = mode === "cues"
-        ? await invoke<ExportPreview>("preview_export_cues", { projectPath: project.path, listId: selected.id, cueIds: request.cueIds })
-        : await invoke<ExportPreview>("preview_export", request);
+      exportProgress = null;
+      const mode: ExportMode = exportFlaggedOnly ? (exportSuffix ? "flagged_numbered" : "flagged") : "numbered";
+      const request = { projectPath: project.path, listId: selected.id, mode, ...(selectedOnly ? { cueIds: selectedCues.map((cue) => cue.id) } : {}) };
+      const preview = selectedOnly
+        ? await invoke<ExportPreview>("preview_export_cues", request)
+        : await invoke<ExportPreview>("preview_export", { ...request, destination: null });
       exportRequest = { ...request, preview };
     });
   }
@@ -963,19 +983,33 @@
       if (!exportRequest) return;
       const { preview, ...request } = exportRequest;
       if (preview.conflicts.length && !await confirm(
-        `Replace ${preview.conflicts.length} existing file(s)? Review the listed paths first.`,
+        `Replace ${preview.conflicts.length} existing file(s)?`,
         { title: "Replace exports", kind: "warning" },
       )) return;
+      exportProgress = { completed: 0, total: preview.destinations.length, exported: 0, failed: 0, status: "running" };
+      let active = true;
+      const onProgress = new Channel<ExportProgress>((progress) => {
+        if (active) exportProgress = { ...progress, status: "running" };
+      });
       const args = {
-        format: exportFormat, confirmedConflicts: preview.conflicts,
+        format: exportFormat, confirmedConflicts: preview.conflicts, onProgress,
         expectedDestinations: preview.destinations, expectedIdentities: preview.identities, expectedSkipped: preview.skipped,
       };
-      const result = request.mode === "cues"
-        ? await invoke<ExportResult>("export_selected_cues", { projectPath: request.projectPath, listId: request.listId, cueIds: request.cueIds, ...args })
-        : await invoke<ExportResult>("export_takes", { ...request, ...args });
-      exportRequest = null;
-      notice = `Exported ${result.exported} take(s); skipped ${result.skipped.length} cue(s).`;
-      if (result.failures.length) error = `Export failures:\n${result.failures.join("\n")}`;
+      try {
+        const result = request.cueIds
+          ? await invoke<ExportResult>("export_selected_cues", { ...request, ...args })
+          : await invoke<ExportResult>("export_takes", { ...request, destination: null, ...args });
+        active = false;
+        exportProgress = { completed: result.exported + result.failures.length, total: preview.destinations.length, exported: result.exported, failed: result.failures.length, status: "finished" };
+        exportRequest = null;
+        notice = `Exported ${result.exported} take(s); skipped ${result.skipped.length} cue(s).`;
+        const errors = [...result.failures, ...(result.progress_error ? [`Progress updates failed: ${result.progress_error}`] : [])];
+        if (errors.length) error = `Export errors:\n${errors.join("\n")}`;
+      } catch (reason) {
+        active = false;
+        if (exportProgress) exportProgress = { ...exportProgress, status: "failed" };
+        throw reason;
+      }
     });
   }
 
@@ -1024,27 +1058,59 @@
     });
   }
 
-  async function saveCue(reset = false) {
-    await perform(async () => {
-      if (!project || !selected || !currentCue) return;
-      const oldSubfolder = currentCue.subfolder;
-      const oldFilename = currentCue.filename;
-      cueData = await invoke<CueListData>("set_cue_overrides", {
-        projectPath: project.path,
-        listId: selected.id,
-        cueId: currentCue.id,
-        overrides: reset
-          ? { prompt: null, subfolder: null, filename: null }
-          : { prompt: cuePrompt, subfolder: cueSubfolder, filename: cueFilename },
-      });
-      const cue = cueData.cues.find((item) => item.id === cueId);
-      if (cue) setCueFields(cue);
-      notice = reset ? "Cue values reset to CSV." : "Cue values saved.";
-      movePreview = null;
-      if (cue?.state.takes.length && (cue.subfolder !== oldSubfolder || cue.filename !== oldFilename)) {
-        notice += " Existing takes remain in place; preview a move below if desired.";
-      }
+  async function persistCue(reset = false) {
+    if (!project || !selected || !currentCue) throw new Error("Select a cue before saving.");
+    const oldSubfolder = currentCue.subfolder;
+    const oldFilename = currentCue.filename;
+    cueData = await invoke<CueListData>("set_cue_overrides", {
+      projectPath: project.path,
+      listId: selected.id,
+      cueId: currentCue.id,
+      overrides: reset
+        ? { prompt: null, subfolder: null, filename: null }
+        : { prompt: cuePrompt, subfolder: cueSubfolder, filename: cueFilename },
     });
+    const cue = cueData.cues.find((item) => item.id === cueId);
+    if (!cue) throw new Error("The saved cue is no longer in the cue list.");
+    setCueFields(cue);
+    notice = reset ? "Cue values reset to CSV." : "Cue values saved.";
+    movePreview = null;
+    if (cue.state.takes.length && (cue.subfolder !== oldSubfolder || cue.filename !== oldFilename)) {
+      notice += " Existing takes remain in place; preview a move below if desired.";
+    }
+  }
+
+  async function saveCue(reset = false) {
+    await perform(() => persistCue(reset));
+  }
+
+  async function navigateCue(direction: number) {
+    const next = cueData?.cues[cueIndex + direction];
+    if (!next) return;
+    if (!cueDirty && !editDirty) {
+      selectCue(next);
+    } else {
+      await perform(async () => {
+        if (editDirty && !validEdit) throw new Error("Enter valid trim and fade points before navigating.");
+        if (editDirty) await persistEdit();
+        if (cueDirty) await persistCue();
+        const savedNext = cueData?.cues.find((cue) => cue.id === next.id);
+        if (!savedNext) throw new Error("The next cue is no longer in the cue list.");
+        selectCue(savedNext);
+      });
+    }
+    await tick();
+    if (cueId !== next.id || activeTab !== "record" || !cueTable) return;
+    const row = cueTable.querySelector<HTMLTableRowElement>("tbody tr.current-cue");
+    if (!row) return;
+    const tableRect = cueTable.getBoundingClientRect();
+    const rowRect = row.getBoundingClientRect();
+    const viewportTop = tableRect.top + cueTable.clientTop;
+    const viewportBottom = viewportTop + cueTable.clientHeight;
+    const header = cueTable.querySelector("thead");
+    const headerBottom = header?.getBoundingClientRect().bottom ?? viewportTop;
+    const visibleTop = Math.min(viewportBottom, Math.max(viewportTop, headerBottom));
+    cueTable.scrollTop += cueScrollOffset(rowRect.top, rowRect.bottom, visibleTop, viewportBottom);
   }
 
   async function saveBatchCues(reset: boolean) {
@@ -1174,10 +1240,7 @@
   }
 
   async function transitionRecording(action: "retake" | "accept_another" | "accept_next" | "finish" | "discard", keyboard = false) {
-    if (!recording) {
-      if (action === "retake") await startRecording(keyboard);
-      return;
-    }
+    if (!recording) return;
     await perform(async () => {
       const next = action === "accept_next" && cueData && cueIndex + 1 < cueData.cues.length
         ? cueData.cues[cueIndex + 1] : null;
@@ -1188,30 +1251,72 @@
   }
 
   function handleShortcut(event: KeyboardEvent) {
+    if (!event.repeat) waveformKeyRepeat.stop();
     const target = event.target;
-    if (activeTab !== "record" || !recordListValid || multiCue || (!recording && gainSaving) || event.repeat || busy || playing || editDirty || (target instanceof HTMLElement &&
-      (["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) || target.isContentEditable))) return;
+    if (activeTab !== "record" || !recordListValid || multiCue || busy || (target instanceof HTMLElement &&
+      (["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) || target.isContentEditable ||
+      ((event.key === " " || event.key === "Enter") && !!target.closest("button"))))) return;
     const key = shortcutKey(event);
+    const movement = waveformShortcut(key);
+    if (movement && !recording && !playing && viewedTake && analysis && edit && !fadeError) {
+      event.preventDefault();
+      if (!event.repeat) {
+        const path = project?.path;
+        const listId = selectedId;
+        const currentCueId = cueId;
+        const takeId = viewedTake.id;
+        waveformKeyRepeat.start(event.key, (milliseconds) => {
+          if (activeTab !== "record" || !recordListValid || multiCue || busy || recording || playing ||
+            project?.path !== path || selectedId !== listId || cueId !== currentCueId ||
+            viewedTake?.id !== takeId || !analysis || !edit || fadeError) return false;
+          const step = Math.max(1, Math.round(viewedTake.sample_rate * milliseconds / 1000));
+          if (movement.fade) {
+            const updated = adjustFade(edit, movement.boundary, movement.direction * step);
+            if (updated.fade_in_end !== edit.fade_in_end || updated.fade_out_start !== edit.fade_out_start) {
+              edit = updated;
+              fadeInText = durationText(updated.fade_in_end - updated.start, viewedTake.sample_rate);
+              fadeOutText = durationText(updated.end - updated.fade_out_start, viewedTake.sample_rate);
+              editDirty = true;
+            }
+          } else {
+            adjustBoundary(movement.boundary, edit[movement.boundary] + movement.direction * step);
+          }
+          return true;
+        });
+      }
+      return;
+    }
+    if (event.repeat || playing || (!recording && gainSaving)) return;
     if (key === shortcuts.retake) {
       event.preventDefault();
-      void transitionRecording("retake", true);
+      if (recording) void transitionRecording("retake", true);
     } else if (recording && key === shortcuts.accept_another) {
       event.preventDefault();
       void transitionRecording("accept_another", true);
-    } else if (recording && key === shortcuts.accept_next) {
+    } else if (key === shortcuts.accept_next) {
       event.preventDefault();
-      void transitionRecording("accept_next", true);
+      if (recording) {
+        if (!capture?.error) void transitionRecording("accept_next", true);
+      } else {
+        void startRecording(true);
+      }
     } else if (recording && key === shortcuts.discard) {
       event.preventDefault();
       void transitionRecording("discard", true);
     } else if (recording && !capture?.error && key === shortcuts.accept_stop) {
       event.preventDefault();
       void transitionRecording("finish", true);
+    } else if (!recording && key === shortcuts.audition && viewedTake && validEdit && !outputMissing && !deviceSettingsDirty) {
+      event.preventDefault();
+      void playTake();
+    } else if (!recording && !gainSaving && cueData && (key === shortcuts.previous_cue || key === shortcuts.next_cue)) {
+      event.preventDefault();
+      void navigateCue(key === shortcuts.previous_cue ? -1 : 1);
     }
   }
 </script>
 
-<svelte:window onkeydown={handleShortcut} />
+<svelte:window onkeydown={handleShortcut} onkeyup={(event) => waveformKeyRepeat.release(event.key)} onblur={waveformKeyRepeat.stop} />
 
 <svelte:head>
   <title>List Rec</title>
@@ -1273,21 +1378,24 @@
         <p class="unfinished">A selected device is unavailable. Choose a replacement.</p>
       {/if}
       <h3>Keyboard shortcuts</h3>
-      <p>Select a shortcut field and press the desired keys. Shortcuts do not trigger while typing.</p>
+      <p>Select a shortcut field and press the desired keys. Shortcuts do not trigger while typing. Left/Right, Command+Left/Right, and their Shift-modified versions are reserved for waveform editing.</p>
       <div class="mapping">
         {#each [
-          { key: "retake" as const, label: "Retake / start" },
+          { key: "accept_next" as const, label: "Record / accept and next cue" },
+          { key: "retake" as const, label: "Retake" },
           { key: "accept_another" as const, label: "Accept and record another" },
-          { key: "accept_next" as const, label: "Accept and next cue" },
           { key: "accept_stop" as const, label: "Accept and stop" },
           { key: "discard" as const, label: "Discard recording" },
+          { key: "audition" as const, label: "Audition" },
+          { key: "previous_cue" as const, label: "Previous cue" },
+          { key: "next_cue" as const, label: "Next cue" },
         ] as shortcut}
           <label>{shortcut.label}
             <input readonly value={shortcuts[shortcut.key]} onkeydown={(event) => bindShortcut(event, shortcut.key)} disabled={busy || recording} />
           </label>
         {/each}
       </div>
-      {#if shortcutConflict}<p class="unfinished" role="alert">Shortcut conflict: choose a different key for each action.</p>{/if}
+      {#if shortcutConflict}<p class="unfinished" role="alert">Shortcut conflict: choose distinct keys that do not conflict with waveform shortcuts.</p>{/if}
       <div class="actions">
         <button onclick={refreshDevices} disabled={busy || recording}><RefreshCw size={16} aria-hidden="true" />Refresh</button>
         <button onclick={saveDevices} disabled={busy || recording || playing || !devicesLoaded || inputMissing || outputMissing}><Save size={16} aria-hidden="true" />Save settings</button>
@@ -1481,7 +1589,7 @@
             {/each}
             {#if recordListValid && selected}
               {#if cueData}
-                <div class="table-wrap cue-table">
+                <div class="table-wrap cue-table" bind:this={cueTable}>
                   <table>
                     <thead><tr><th>Status</th><th>Cue ID</th><th>Takes</th><th>Preview</th><th>Filename</th><th>Subfolder</th><th>Prompt</th></tr></thead>
                     <tbody>
@@ -1497,7 +1605,7 @@
                           "status-warning": cue.state.takes.some((take) => takeWarnings(take).length > 0),
                         }} aria-selected={selectedCueIds.includes(cue.id)} tabindex={navigationDisabled ? -1 : 0}
                           onclick={(event) => selectCueRow(cue, event)}
-                          onkeydown={(event) => { if (!navigationDisabled && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); selectCueRow(cue, event); } }}>
+                          onkeydown={(event) => { if (!navigationDisabled && event.key === " " && (event.metaKey || event.ctrlKey || event.shiftKey)) { event.preventDefault(); event.stopPropagation(); selectCueRow(cue, event); } }}>
                           <td>
                             <span class="status-icon" role="img" aria-label={cueStatusLabel(cue)} title={cueStatusLabel(cue)}>
                               {#if cueStatusLabel(cue) === "Needs attention"}
@@ -1535,7 +1643,7 @@
                     </tbody>
                   </table>
                 </div>
-                <p class="muted selection-help">Command/Ctrl-click to select multiple cues; Shift-click to select a range.</p>
+                <p class="muted selection-help">Command/Ctrl-click to select multiple cues; Shift-click to select a range. On a focused row, use Command/Ctrl+Space or Shift+Space.</p>
               {/if}
             {/if}
           </aside>
@@ -1612,20 +1720,20 @@
                       <button class="prompt-edit" type="button" aria-label="Edit prompt" onclick={() => promptEditEnabled = true} disabled={recording || promptEditEnabled}><Pencil size={14} aria-hidden="true" />Edit</button>
                     </div>
                   </div>
-                  <textarea id="cue-prompt" style={`font-size: ${promptFontSize}px`} bind:value={cuePrompt} oninput={() => cueDirty = true} readonly={!promptEditEnabled} disabled={recording}></textarea>
+                  <textarea id="cue-prompt" style={`font-size: ${promptFontSize}px`} bind:value={cuePrompt} oninput={() => cueDirty = true} readonly={!promptEditEnabled} disabled={busy || recording}></textarea>
                 </div>
                 <div class="cue-path-fields">
                   <label>Subfolder
-                    <input bind:value={cueSubfolder} oninput={() => cueDirty = true} disabled={recording} />
+                    <input bind:value={cueSubfolder} oninput={() => cueDirty = true} disabled={busy || recording} />
                   </label>
                   <label>Filename
-                    <input bind:value={cueFilename} oninput={() => cueDirty = true} disabled={recording} />
+                    <input bind:value={cueFilename} oninput={() => cueDirty = true} disabled={busy || recording} />
                   </label>
                 </div>
               </div>
               <div class="actions">
-                <button onclick={() => selectCue(cueData!.cues[cueIndex - 1])} disabled={busy || recording || playing || cueDirty || editDirty || cueIndex <= 0}><ChevronLeft size={16} aria-hidden="true" />Previous</button>
-                <button onclick={() => selectCue(cueData!.cues[cueIndex + 1])} disabled={busy || recording || playing || cueDirty || editDirty || cueIndex >= cueData.cues.length - 1}>Next<ChevronRight size={16} aria-hidden="true" /></button>
+                <button title={`Previous cue (${shortcuts.previous_cue})`} onclick={() => selectCue(cueData!.cues[cueIndex - 1])} disabled={busy || recording || playing || cueDirty || editDirty || cueIndex <= 0}><ChevronLeft size={16} aria-hidden="true" />Previous</button>
+                <button title={`Next cue (${shortcuts.next_cue})`} onclick={() => selectCue(cueData!.cues[cueIndex + 1])} disabled={busy || recording || playing || cueDirty || editDirty || cueIndex >= cueData.cues.length - 1}>Next<ChevronRight size={16} aria-hidden="true" /></button>
                 <button class="primary" onclick={() => saveCue()} disabled={busy || recording || !cueDirty}><Save size={16} aria-hidden="true" />Save cue</button>
                 <button onclick={() => setCueFields(currentCue!)} disabled={busy || recording || !cueDirty}><Undo2 size={16} aria-hidden="true" />Discard</button>
                 <button onclick={() => saveCue(true)} disabled={busy || recording}><RotateCcw size={16} aria-hidden="true" />Reset</button>
@@ -1635,31 +1743,30 @@
                 </button>
               </div>
               {#if currentCue.state.skipped}<p class="muted">This cue is marked skipped.</p>{/if}
-              {#if cueDirty}<p class="muted">Save or reset cue values before navigating.</p>{/if}
+              {#if cueDirty}<p class="muted">Save or reset cue values before navigating, or use the previous/next cue shortcuts to save and move.</p>{/if}
               <section class="record-transport" aria-label="Recording transport">
                 <div class="transport-buttons" role="group" aria-label="Recording controls">
-                  <button class="primary" title={`${recording ? "Retake" : "Record"} (${shortcuts.retake})`} onclick={() => recording ? transitionRecording("retake") : startRecording()} disabled={busy || (!recording && (gainSaving || cueDirty || editDirty || playing || listError || settingsDirty || inputMissing || deviceSettingsDirty))}>
-                    <CassetteTape size={24} aria-hidden="true" />
-                    <span>{recording ? "Retake" : "Record"}</span>
+                  <button class="primary" title={`${recording ? "Accept + next" : "Record"} (${shortcuts.accept_next})`} onclick={(event) => recording ? transitionRecording("accept_next", event.detail === 0) : startRecording(event.detail === 0)} disabled={busy || (recording ? !!capture?.error : (gainSaving || cueDirty || editDirty || playing || listError || settingsDirty || inputMissing || deviceSettingsDirty))}>
+                    {#if recording}<CircleArrowDown size={24} aria-hidden="true" />{:else}<CassetteTape size={24} aria-hidden="true" />{/if}
+                    <span>{recording ? "Next" : "Record"}</span>
                   </button>
-                  <button title={`Accept + next (${shortcuts.accept_next})`} onclick={() => transitionRecording("accept_next")} disabled={busy || !recording || !!capture?.error}>
-                    <CircleArrowDown size={24} aria-hidden="true" />
-                    <span>Next</span>
+                  <button title={`Retake (${shortcuts.retake})`} onclick={(event) => transitionRecording("retake", event.detail === 0)} disabled={busy || !recording}>
+                    <RotateCcw size={24} aria-hidden="true" /><span>Retake</span>
                   </button>
-                  <button title={`Accept + take (${shortcuts.accept_another})`} onclick={() => transitionRecording("accept_another")} disabled={busy || !recording || !!capture?.error}>
+                  <button title={`Accept + take (${shortcuts.accept_another})`} onclick={(event) => transitionRecording("accept_another", event.detail === 0)} disabled={busy || !recording || !!capture?.error}>
                     <CirclePlus size={24} aria-hidden="true" />
                     <span>Take</span>
                   </button>
-                  <button title={`Accept + stop (${shortcuts.accept_stop})`} onclick={() => transitionRecording("finish")} disabled={busy || !recording || !!capture?.error}>
+                  <button title={`Accept + stop (${shortcuts.accept_stop})`} onclick={(event) => transitionRecording("finish", event.detail === 0)} disabled={busy || !recording || !!capture?.error}>
                     <Square size={24} aria-hidden="true" /><span>Stop</span>
                   </button>
-                  <button title={`Discard (${shortcuts.discard})`} onclick={() => transitionRecording("discard")} disabled={busy || !recording}>
+                  <button title={`Discard (${shortcuts.discard})`} onclick={(event) => transitionRecording("discard", event.detail === 0)} disabled={busy || !recording}>
                     <X size={24} aria-hidden="true" /><span>Discard</span>
                   </button>
                 </div>
                 {#if capture?.error}<p class="unfinished" role="alert">{capture.error}</p>{/if}
                 {#if settingsDirty}<p class="unfinished">Save recording settings before recording.</p>{/if}
-                {#if shortcutConflict}<p class="unfinished" role="alert">Shortcut conflict: choose a different key for each action in Settings.</p>{/if}
+                {#if shortcutConflict}<p class="unfinished" role="alert">Shortcut conflict: choose distinct keys that do not conflict with waveform shortcuts.</p>{/if}
                 {#each capture?.jobs.filter((job) => job.status === "failed" && job.cue_id === currentCue.id) ?? [] as job (job.id)}
                   <p class="unfinished" role="alert"><span title={job.cue_id}>Cue {shortCueIds.get(job.cue_id) ?? job.cue_id}</span>: {job.message}</p>
                 {/each}
@@ -1670,50 +1777,62 @@
               <div class="recorder">
                 <div class="section-heading">
                   <div class="review-heading">
-                    <h3>{recording ? "Recording" : viewedTake ? `Take ${viewedTake.index}` : "Ready to record"}</h3>
+                    <h3>{recording ? "Recording" : viewedTake ? `Take ${viewedTake.index}` : automaticTake ? `Take ${automaticTake.index}` : "Ready to record"}</h3>
                     {#if !recording && viewedTake && analysis && edit}
                       <details class="review-help">
                         <summary aria-label="Waveform editing help"><Info size={16} aria-hidden="true" /></summary>
-                        <div>Drag the handles to set fade boundaries. Arrow keys move them by 10 ms; Shift + arrow moves them by 100 ms. Home and End move to the limits. The source is never altered.</div>
+                        <div>Drag the handles to set fade boundaries. Left and Right move the in point; Command + Left or Right moves the out point. Shift + Left or Right moves the fade-in end; Shift + Command + Left or Right moves the fade-out start. Tap to move 10 ms, or hold to repeat in 30 ms steps. The source is never altered.</div>
                       </details>
                     {/if}
                   </div>
-                  {#if recording && capture}<span>{(capture.frames / capture.sample_rate).toFixed(1)} s</span>{/if}
+                  {#if recording && capture}
+                    <span>{(capture.frames / capture.sample_rate).toFixed(1)} s</span>
+                  {:else if playing && viewedTake && analysis && edit}
+                    <span class="playback-status" role="status" aria-label="Playback active" title="Playback active">
+                      <svg width="18" height="16" viewBox="0 0 18 16" aria-hidden="true">
+                        <rect x="1" y="4" width="3" height="8" rx="1.5" />
+                        <rect x="7.5" y="1" width="3" height="14" rx="1.5" />
+                        <rect x="14" y="4" width="3" height="8" rx="1.5" />
+                      </svg>
+                    </span>
+                  {/if}
                 </div>
-                <Waveform
-                  points={recording ? (capture?.waveform ?? []) : (analysis?.waveform ?? [])}
-                  label={recording ? "Live recording waveform" : "Saved take waveform"}
-                  markers={!recording && analysis && edit ? [
-                    { position: edit.fade_in_end / analysis.frames, label: "Fade in end", color: "#a99afa" },
-                    { position: edit.fade_out_start / analysis.frames, label: "Fade out start", color: "#a99afa" },
-                  ] : []}
-                  handles={!recording && viewedTake && edit ? [
-                    { id: "start", label: "Fade-in start", value: edit.start, ...boundaryLimits(edit, viewedTake.frames, "start") },
-                    { id: "end", label: "Fade-out end", value: edit.end, ...boundaryLimits(edit, viewedTake.frames, "end") },
-                  ] : []}
-                  frames={viewedTake?.frames ?? 0}
-                  sampleRate={viewedTake?.sample_rate ?? 1}
-                  disabled={busy || playing || !!fadeError}
-                  onhandlechange={adjustBoundary}
-                />
-                {#if !recording && viewedTake && analysis && edit}
-                  {#if analysis.clipped}<p class="unfinished">This take may be clipped.</p>{:else if analysis.peak < 0.05}<p class="unfinished">This take is very quiet.</p>{/if}
-                  <div class="review-controls">
+                <div class="waveform-display" aria-busy={loadingTake}>
+                  <Waveform
+                    points={recording ? (capture?.waveform ?? []) : (analysis?.waveform ?? (loadingTake ? previousWaveform : []))}
+                    label={recording ? "Live recording waveform" : loadingTake ? "Previous waveform while loading" : "Saved take waveform"}
+                    markers={!recording && analysis && edit ? [
+                      { position: edit.fade_in_end / analysis.frames, label: "Fade in end", color: "#a99afa" },
+                      { position: edit.fade_out_start / analysis.frames, label: "Fade out start", color: "#a99afa" },
+                    ] : []}
+                    handles={!recording && viewedTake && edit ? [
+                      { id: "start", label: "Fade-in start", value: edit.start, ...boundaryLimits(edit, viewedTake.frames, "start") },
+                      { id: "end", label: "Fade-out end", value: edit.end, ...boundaryLimits(edit, viewedTake.frames, "end") },
+                    ] : []}
+                    frames={viewedTake?.frames ?? 0}
+                    sampleRate={viewedTake?.sample_rate ?? 1}
+                    disabled={busy || playing || !!fadeError || loadingTake}
+                    onhandlechange={adjustBoundary}
+                  />
+                  {#if loadingTake}<span class="waveform-loading" role="status" aria-label="Loading take waveform"><LoaderCircle size={16} aria-hidden="true" /></span>{/if}
+                </div>
+                {#if !recording && ((viewedTake && analysis && edit) || loadingTake)}
+                  {#if analysis?.clipped}<p class="unfinished">This take may be clipped.</p>{:else if analysis && analysis.peak < 0.05}<p class="unfinished">This take is very quiet.</p>{/if}
+                  <div class={["review-controls", { loading: loadingTake }]} aria-hidden={loadingTake}>
                     <div class="actions">
-                      <button onclick={playTake} disabled={busy || recording || playing || !validEdit || outputMissing || deviceSettingsDirty}><Play size={16} aria-hidden="true" />Audition</button>
-                      <button onclick={stopPlayback} disabled={busy || !playing}><Square size={16} aria-hidden="true" />Stop</button>
+                      <button title={`Audition (${shortcuts.audition})`} onclick={playTake} disabled={loadingTake || busy || recording || playing || !validEdit || outputMissing || deviceSettingsDirty}><Play size={16} aria-hidden="true" />Audition</button>
+                      <button onclick={stopPlayback} disabled={loadingTake || busy || !playing}><Square size={16} aria-hidden="true" />Stop</button>
+                      <button onclick={() => resetEdit(viewedTake!)} disabled={loadingTake || busy || playing || !editDirty}><Undo2 size={16} aria-hidden="true" />Discard</button>
+                      <button class="primary" onclick={saveEdit} disabled={loadingTake || busy || recording || playing || !editDirty || !validEdit}><Save size={16} aria-hidden="true" />Save edit</button>
                     </div>
                     <div class="fade-controls">
-                      <div class="fade-control"><label for="fade-in">Fade in (ms)</label><NumberStepper id="fade-in" label="fade in" value={fadeInText} allowFraction oninput={(value) => setFadeDuration("in", value)} disabled={busy || recording || playing} /></div>
-                      <div class="fade-control"><label for="fade-out">Fade out (ms)</label><NumberStepper id="fade-out" label="fade out" value={fadeOutText} allowFraction oninput={(value) => setFadeDuration("out", value)} disabled={busy || recording || playing} /></div>
-                    </div>
-                    <div class="actions">
-                      <button onclick={() => resetEdit(viewedTake!)} disabled={busy || playing || !editDirty}><Undo2 size={16} aria-hidden="true" />Discard</button>
-                      <button class="primary" onclick={saveEdit} disabled={busy || recording || playing || !editDirty || !validEdit}><Save size={16} aria-hidden="true" />Save edit</button>
+                      <div class="fade-control"><label for="fade-in">Fade in (ms)</label><NumberStepper id="fade-in" label="fade in" value={fadeInText} allowFraction oninput={(value) => setFadeDuration("in", value)} disabled={loadingTake || busy || recording || playing} /></div>
+                      <div class="fade-control"><label for="fade-out">Fade out (ms)</label><NumberStepper id="fade-out" label="fade out" value={fadeOutText} allowFraction oninput={(value) => setFadeDuration("out", value)} disabled={loadingTake || busy || recording || playing} /></div>
                     </div>
                   </div>
-                  {#if fadeError}<p class="unfinished" role="alert">{fadeError}</p>{:else if !validEdit}<p class="unfinished">Points must be ordered within the recording, with trim start before trim end.</p>{/if}
-                  {#if playing}<p class="muted">Playback: {playback.state}</p>{/if}
+                  {#if !loadingTake}
+                    {#if fadeError}<p class="unfinished" role="alert">{fadeError}</p>{:else if !validEdit}<p class="unfinished">Points must be ordered within the recording, with trim start before trim end.</p>{/if}
+                  {/if}
                 {/if}
               </div>
               <section class="takes">
@@ -1793,21 +1912,24 @@
                     <option value="high_quality">48 kHz / 24-bit mono</option>
                   </select>
                 </label>
+                <div class="export-options">
+                  <label><input type="checkbox" role="switch" bind:checked={exportFlaggedOnly} onchange={() => exportRequest = null} disabled={busy || recording || playing} /> Only flagged takes</label>
+                  <label><input type="checkbox" role="switch" checked={!exportFlaggedOnly || exportSuffix} onchange={(event) => { exportSuffix = event.currentTarget.checked; exportRequest = null; }} disabled={busy || recording || playing || !exportFlaggedOnly} /> Include take suffix</label>
+                </div>
                 <div class="actions">
-                  <button onclick={() => previewExport("numbered")} disabled={busy || recording || playing || cueDirty || editDirty || listError}><FileAudio size={16} aria-hidden="true" />All takes</button>
-                  <button onclick={() => previewExport("selected")} disabled={busy || recording || playing || cueDirty || editDirty || listError}><ListMusic size={16} aria-hidden="true" />Export flagged</button>
-                  <button onclick={() => previewExport("cues")} disabled={busy || recording || playing || cueDirty || editDirty || listError || !selectedCues.length}><Download size={16} aria-hidden="true" />Export selected</button>
+                  <button onclick={() => previewExport(false)} disabled={busy || recording || playing || cueDirty || editDirty || listError}><FileAudio size={16} aria-hidden="true" />Export all cues</button>
+                  <button onclick={() => previewExport(true)} disabled={busy || recording || playing || cueDirty || editDirty || listError || !selectedCues.length}><Download size={16} aria-hidden="true" />Export selected cues</button>
                 </div>
               </div>
               <p class="muted">Source device quality limits the effective output quality. Exports do not change source recordings.</p>
-              {#if exportRequest}
-                <p>Export {exportRequest.preview.destinations.length} take(s); skip {exportRequest.preview.skipped.length} cue(s).</p>
-                {#if exportRequest.preview.skipped.length}<p class="muted">Skipped cue IDs: {exportRequest.preview.skipped.join(", ")}</p>{/if}
-                <div class="export-paths">
-                  {#each exportRequest.preview.destinations as path}
-                    <div>{exportRequest.preview.conflicts.includes(path) ? "REPLACE: " : ""}{path}</div>
-                  {/each}
+              {#if exportProgress}
+                <div class="export-progress" role="status">
+                  <label for="export-progress">{exportProgress.status === "running" ? "Exporting" : exportProgress.status === "failed" ? "Export stopped" : "Export finished"}: {exportProgress.completed} of {exportProgress.total} take(s) processed{exportProgress.failed ? `, ${exportProgress.failed} failed` : ""}</label>
+                  <progress id="export-progress" value={exportProgress.completed} max={exportProgress.total}></progress>
                 </div>
+              {/if}
+              {#if exportRequest}
+                <p>Export {exportRequest.preview.destinations.length} take(s); skip {exportRequest.preview.skipped.length} cue(s); replace {exportRequest.preview.conflicts.length} existing file(s).</p>
                 <div class="actions">
                   <button class="primary" onclick={exportTakes} disabled={busy || recording || playing || cueDirty || editDirty || listError || !exportRequest.preview.destinations.length}><Download size={16} aria-hidden="true" />Export</button>
                   <button onclick={() => exportRequest = null} disabled={busy}><X size={16} aria-hidden="true" />Cancel</button>
@@ -1851,7 +1973,11 @@
   .export-heading span { font-size: 12px; }
   .export-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
   .export-controls label { flex: 1 1 200px; min-width: 0; max-width: 290px; }
+  .export-options { display: flex; flex-wrap: wrap; gap: 8px 16px; }
+  .export-controls .export-options label { display: flex; flex: none; align-items: center; font-weight: 400; }
   .export-controls .actions { margin: 0; gap: 8px; }
+  .export-progress { margin-top: 8px; }
+  .export-progress progress { display: block; width: 100%; accent-color: #80dbc2; }
   .export-panel > p.muted { margin: 8px 0 0; font-size: 12px; }
   .cleanup-panel { align-self: start; }
   .project-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -1884,6 +2010,8 @@
   .mapping { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
   .setting-number { display: grid; gap: 6px; align-content: start; }
   .recorder { border-top: 1px solid #39475a; margin-top: 24px; padding-top: 12px; }
+  .waveform-display { position: relative; }
+  .waveform-loading { position: absolute; top: 8px; right: 8px; display: flex; padding: 4px; background: #101821; border-radius: 4px; color: #a8b3c2; }
   .takes { border-top: 1px solid #39475a; margin-top: 24px; }
   .take-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
   .take-row span { flex: 1; overflow-wrap: anywhere; }
@@ -1960,14 +2088,22 @@
   .cue-path-fields { display: grid; grid-template-rows: repeat(2, minmax(0, 1fr)); gap: 8px; min-width: 0; }
   .record-panel .record-transport, .record-panel .recorder, .record-panel .takes { border-top: 1px solid #39475a; margin-top: 16px; padding-top: 16px; }
   .recorder > .section-heading { position: relative; }
+  .playback-status { display: flex; align-items: center; height: 16px; }
+  .playback-status svg { fill: #80dbc2; }
+  .playback-status rect { transform-box: fill-box; transform-origin: center; animation: playback-pulse .8s ease-in-out infinite alternate; }
+  .playback-status rect:nth-child(2) { animation-delay: -.4s; }
+  .playback-status rect:nth-child(3) { animation-delay: -.2s; }
+  @keyframes playback-pulse { from { transform: scaleY(.4); } to { transform: scaleY(1); } }
+  @media (prefers-reduced-motion: reduce) { .playback-status rect { animation: none; } }
   .review-heading { display: flex; align-items: center; gap: 8px; }
   .review-help summary { display: flex; align-items: center; color: #a8b3c2; cursor: pointer; list-style: none; }
   .review-help summary::-webkit-details-marker { display: none; }
   .review-help summary:focus-visible { outline: 2px solid #80dbc2; outline-offset: 3px; }
   .review-help div { position: absolute; z-index: 2; top: calc(100% + 6px); left: 0; width: min(320px, 100%); padding: 10px; background: #293448; border: 1px solid #46546b; border-radius: 7px; font-size: 12px; }
   .review-controls { display: flex; align-items: end; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-top: 10px; }
+  .review-controls.loading { visibility: hidden; }
   .record-panel .review-controls .actions { margin-top: 0; }
-  .fade-controls { display: flex; flex-wrap: wrap; gap: 8px; }
+  .fade-controls { display: flex; flex-wrap: wrap; gap: 8px; margin-left: auto; }
   .fade-control { display: flex; align-items: center; gap: 6px; }
   .transport-buttons { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 105px), 1fr)); gap: 5px; max-width: 650px; }
   .record-panel .transport-buttons button { display: flex; flex-direction: column; gap: 5px; min-width: 0; padding: 8px 4px; font-size: 11px; line-height: 1.2; }
