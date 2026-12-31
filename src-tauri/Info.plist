@@ -3,6 +3,6 @@
 <plist version="1.0">
 <dict>
   <key>NSMicrophoneUsageDescription</key>
-  <string>CueFlow needs microphone access to record cue takes.</string>
+  <string>CuePunch needs microphone access to record cue takes.</string>
 </dict>
 </plist>

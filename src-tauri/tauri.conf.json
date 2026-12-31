@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "CueFlow",
+  "productName": "CuePunch",
   "version": "0.1.0",
   "identifier": "com.listrec.desktop",
   "build": {
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "CueFlow",
+        "title": "CuePunch",
         "width": 1200,
         "height": 800,
         "minWidth": 900,

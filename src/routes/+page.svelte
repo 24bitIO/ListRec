@@ -1319,7 +1319,7 @@
 <svelte:window onkeydown={handleShortcut} onkeyup={(event) => waveformKeyRepeat.release(event.key)} onblur={waveformKeyRepeat.stop} />
 
 <svelte:head>
-  <title>CueFlow</title>
+  <title>CuePunch</title>
 </svelte:head>
 
 <div class={["app", { "record-active": !!project && activeTab === "record" }]}>
